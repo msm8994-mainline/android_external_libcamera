@@ -109,6 +109,27 @@ CameraBuffer::Private::Private([[maybe_unused]] CameraBuffer *cameraBuffer,
 
 		offset += planeSize;
 	}
+
+	/*
+	 * Gralloc pads lines and planes to suit the hardware (minigbm, for
+	 * instance, aligns NV12 lines to 128 bytes and the chroma plane to
+	 * 32 lines): use its layout when it reports one.
+	 */
+	std::vector<android::ui::PlaneLayout> layouts;
+	if (android::GraphicBufferMapper::get().getPlaneLayouts(handle_, &layouts) == android::OK &&
+	    layouts.size() == numPlanes) {
+		for (unsigned int i = 0; i < numPlanes; ++i) {
+			const auto &layout = layouts[i];
+
+			if (layout.offsetInBytes < 0 || layout.strideInBytes <= 0 ||
+			    layout.offsetInBytes + layout.totalSizeInBytes > bufferLength_)
+				break;
+
+			planeInfo_[i].offset = layout.offsetInBytes;
+			planeInfo_[i].stride = layout.strideInBytes;
+			planeInfo_[i].size = layout.totalSizeInBytes;
+		}
+	}
 }
 
 CameraBuffer::Private::~Private()

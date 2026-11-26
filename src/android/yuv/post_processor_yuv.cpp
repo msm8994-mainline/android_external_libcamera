@@ -107,9 +107,9 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 					sourceStride_[1],
 					sourceSize_.width, sourceSize_.height,
 					destination->plane(0).data(),
-					destinationStride_[0],
+					destination->stride(0),
 					destination->plane(1).data(),
-					destinationStride_[1],
+					destination->stride(1),
 					destinationSize_.width,
 					destinationSize_.height,
 					libyuv::FilterMode::kFilterBilinear);
@@ -118,9 +118,9 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 		ret = libyuv::YUY2ToNV12(sourceMapped.planes()[0].data(),
 					 sourceStride_[0],
 					 destination->plane(0).data(),
-					 destinationStride_[0],
+					 destination->stride(0),
 					 destination->plane(1).data(),
-					 destinationStride_[1],
+					 destination->stride(1),
 					 destinationSize_.width,
 					 destinationSize_.height);
 		break;
@@ -142,9 +142,9 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 		if (!ret)
 			ret = libyuv::ARGBToNV12(argb, argbStride,
 						 destination->plane(0).data(),
-						 destinationStride_[0],
+						 destination->stride(0),
 						 destination->plane(1).data(),
-						 destinationStride_[1],
+						 destination->stride(1),
 						 destinationSize_.width,
 						 destinationSize_.height);
 		break;
