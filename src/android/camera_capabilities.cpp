@@ -413,11 +413,12 @@ void CameraCapabilities::computeHwLevel(
 }
 
 int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
-				   int orientation, int facing)
+				   int orientation, int facing, bool hasFlash)
 {
 	camera_ = camera;
 	orientation_ = orientation;
 	facing_ = facing;
+	hasFlash_ = hasFlash;
 	rawStreamAvailable_ = false;
 	maxFrameDuration_ = 0;
 
@@ -1342,7 +1343,12 @@ int CameraCapabilities::initializeStaticMetadata()
 		    ANDROID_SYNC_MAX_LATENCY_UNKNOWN);
 
 	/* Flash static metadata. */
-	char flashAvailable = ANDROID_FLASH_INFO_AVAILABLE_FALSE;
+	/*
+	 * A torch driven by the HAL (see CameraHalManager::setTorchMode()).
+	 * Capture requests do not fire it yet.
+	 */
+	char flashAvailable = hasFlash_ ? ANDROID_FLASH_INFO_AVAILABLE_TRUE
+					: ANDROID_FLASH_INFO_AVAILABLE_FALSE;
 	staticMetadata_->addEntry(ANDROID_FLASH_INFO_AVAILABLE,
 				  flashAvailable);
 

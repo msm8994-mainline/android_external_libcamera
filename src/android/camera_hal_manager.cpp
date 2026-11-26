@@ -7,6 +7,12 @@
 
 #include "camera_hal_manager.h"
 
+#include <algorithm>
+
+#include <unistd.h>
+
+#include <fcntl.h>
+
 #include <libcamera/base/log.h>
 
 #include <libcamera/camera.h>
@@ -91,6 +97,12 @@ CameraHalManager::open(unsigned int id, const hw_module_t *hardwareModule)
 	int ret = camera->open(hardwareModule);
 	if (ret)
 		return { nullptr, ret };
+
+	/* The torch is unavailable while its camera is open */
+	if (!camera->flashLed().empty()) {
+		writeTorch(camera, false);
+		notifyTorch(id, TORCH_MODE_STATUS_NOT_AVAILABLE);
+	}
 
 	LOG(HAL, Info) << "Open camera '" << id << "'";
 
@@ -237,6 +249,100 @@ CameraDevice *CameraHalManager::cameraDeviceFromHalId(unsigned int id)
 		return nullptr;
 
 	return iter->get();
+}
+
+static int writeLedAttr(const std::string &path, unsigned int value)
+{
+	std::string str = std::to_string(value);
+	int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+
+	ssize_t ret = ::write(fd, str.c_str(), str.size());
+	int err = ret < 0 ? -errno : 0;
+	::close(fd);
+
+	return err;
+}
+
+static unsigned int readLedAttr(const std::string &path)
+{
+	char buf[16] = {};
+	int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+
+	ssize_t ret = ::read(fd, buf, sizeof(buf) - 1);
+	::close(fd);
+	if (ret <= 0)
+		return 0;
+
+	return strtoul(buf, nullptr, 10);
+}
+
+int CameraHalManager::writeTorch(CameraDevice *camera, bool enabled)
+{
+	const std::string dir = "/sys/class/leds/" + camera->flashLed() + "/";
+	unsigned int level = 0;
+	if (enabled) {
+		unsigned int max = readLedAttr(dir + "max_brightness");
+		if (!max)
+			return -ENODEV;
+		/* Two thirds of the maximum, like the vendor torch (120 mA of 200 mA) */
+		level = std::max(1u, max * 2 / 3);
+	}
+
+	int ret = writeLedAttr(dir + "brightness", level);
+	if (ret)
+		LOG(HAL, Error) << "Failed to set the torch of camera "
+				<< camera->id() << ": " << strerror(-ret);
+	return ret;
+}
+
+void CameraHalManager::notifyTorch(unsigned int id, int status)
+{
+	if (callbacks_ && callbacks_->torch_mode_status_change)
+		callbacks_->torch_mode_status_change(callbacks_,
+						     std::to_string(id).c_str(),
+						     status);
+}
+
+/*
+ * Drive the torch through the LED class device named by the "flash" entry
+ * of the camera in the HAL configuration file. The camera itself owns the
+ * LED while it is open (see open() and cameraClosed()).
+ */
+int CameraHalManager::setTorchMode(unsigned int id, bool enabled)
+{
+	MutexLocker locker(mutex_);
+
+	CameraDevice *camera = cameraDeviceFromHalId(id);
+	if (!camera)
+		return -EINVAL;
+
+	if (camera->flashLed().empty())
+		return -ENOSYS;
+
+	if (camera->isOpen())
+		return -EUSERS;
+
+	int ret = writeTorch(camera, enabled);
+	if (ret)
+		return ret;
+
+	notifyTorch(id, enabled ? TORCH_MODE_STATUS_AVAILABLE_ON
+				: TORCH_MODE_STATUS_AVAILABLE_OFF);
+
+	return 0;
+}
+
+void CameraHalManager::cameraClosed(unsigned int id)
+{
+	MutexLocker locker(mutex_);
+
+	CameraDevice *camera = cameraDeviceFromHalId(id);
+	if (camera && !camera->flashLed().empty())
+		notifyTorch(id, TORCH_MODE_STATUS_AVAILABLE_OFF);
 }
 
 unsigned int CameraHalManager::numCameras() const

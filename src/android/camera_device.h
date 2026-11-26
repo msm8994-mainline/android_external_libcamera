@@ -56,6 +56,8 @@ public:
 	const std::string &maker() const { return maker_; }
 	const std::string &model() const { return model_; }
 	int facing() const { return facing_; }
+	const std::string &flashLed() const { return flashLed_; }
+	bool isOpen() const { return open_; }
 	int orientation() const { return orientation_; }
 	unsigned int maxJpegBufferSize() const;
 
@@ -125,6 +127,8 @@ private:
 	std::string model_;
 
 	int facing_;
+	std::string flashLed_;
+	bool open_ = false;
 	int orientation_;
 
 	CameraMetadata lastSettings_;

@@ -15,6 +15,8 @@
 struct CameraConfigData {
 	int facing = -1;
 	int rotation = -1;
+	/* LED class device of the torch, empty when there is none */
+	std::string flash;
 };
 
 class CameraHalConfig final : public libcamera::Extensible

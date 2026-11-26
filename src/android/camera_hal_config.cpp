@@ -106,6 +106,11 @@ int CameraHalConfig::Private::parseCameraConfigData(const std::string &cameraId,
 	if (parseRotation(cameraObject, cameraConfigData))
 		return -EINVAL;
 
+	/* Parse the optional property "flash" */
+	if (cameraObject.contains("flash"))
+		cameraConfigData.flash =
+			cameraObject["flash"].get<std::string>("");
+
 	return 0;
 }
 

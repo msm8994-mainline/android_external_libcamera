@@ -29,6 +29,7 @@
 
 #include "camera_buffer.h"
 #include "camera_hal_config.h"
+#include "camera_hal_manager.h"
 #include "camera_ops.h"
 #include "camera_request.h"
 #include "hal_framebuffer.h"
@@ -418,7 +419,11 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
 		orientation_ = 0;
 	}
 
-	return capabilities_.initialize(camera_, orientation_, facing_);
+	if (cameraConfigData)
+		flashLed_ = cameraConfigData->flash;
+
+	return capabilities_.initialize(camera_, orientation_, facing_,
+					!flashLed_.empty());
 }
 
 /*
@@ -445,6 +450,7 @@ int CameraDevice::open(const hw_module_t *hardwareModule)
 	 */
 	camera3Device_.ops = &hal_dev_ops;
 	camera3Device_.priv = this;
+	open_ = true;
 
 	return 0;
 }
@@ -454,6 +460,9 @@ void CameraDevice::close()
 	stop();
 
 	camera_->release();
+	open_ = false;
+
+	CameraHalManager::instance()->cameraClosed(id_);
 }
 
 void CameraDevice::flush()
