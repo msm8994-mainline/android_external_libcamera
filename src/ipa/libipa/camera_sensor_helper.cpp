@@ -887,6 +887,19 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("ov13858", CameraSensorHelperOv13858)
 
+class CameraSensorHelperOv13860 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperOv13860()
+	{
+		/* 16 at 10 bits, measured on the OnePlus 2 */
+		blackLevel_ = 1024;
+		/* 4.4 fixed point gain register, 0x10 is 1x */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("ov13860", CameraSensorHelperOv13860)
+
 class CameraSensorHelperS5k5e9 : public CameraSensorHelper
 {
 public:
