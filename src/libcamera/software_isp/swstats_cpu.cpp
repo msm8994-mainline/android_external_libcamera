@@ -297,6 +297,17 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
 
 	SWSTATS_START_LINE_STATS(uint8_t)
 
+	/*
+	 * Focus measure: squared differences between the greens 2 pixels apart
+	 * on both rows of the block (G at bytes 1/3 of the B-G row, 0/2 of the
+	 * G-R row), summed per zone of a kAfGrid x kAfGrid grid.
+	 */
+	const unsigned int afBase = afRow_ * SwIspStats::kAfGrid;
+	const unsigned int afZoneBytes = (widthInBytes + SwIspStats::kAfGrid - 1) / SwIspStats::kAfGrid;
+	unsigned int afZone = 0, afNext = afZoneBytes;
+	uint64_t afSum = 0;
+	uint32_t afN = 0;
+
 	/* x += 5 sample every other 2x2 block */
 	for (unsigned int x = 0; x < widthInBytes; x += 5) {
 		/* BGGR */
@@ -304,9 +315,27 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
 		g = src0[x + 1];
 		g2 = src1[x];
 		r = src1[x + 1];
+
+		if (x >= afNext) {
+			stats.afSharpness[afBase + afZone] += afSum;
+			stats.afSamples[afBase + afZone] += afN;
+			afSum = 0;
+			afN = 0;
+			afZone++;
+			afNext += afZoneBytes;
+		}
+		int d0 = static_cast<int>(src0[x + 3]) - g;
+		int d1 = static_cast<int>(src1[x + 2]) - g2;
+		afSum += d0 * d0 + d1 * d1;
+		afN++;
+
 		g = (g + g2) / 2;
 		/* Data is already 8 bits, divide by 1 */
 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+	}
+	if (afZone < SwIspStats::kAfGrid) {
+		stats.afSharpness[afBase + afZone] += afSum;
+		stats.afSamples[afBase + afZone] += afN;
 	}
 
 	SWSTATS_FINISH_LINE_STATS()
@@ -408,6 +437,8 @@ void SwStatsCpu::startFrame(uint32_t frame)
 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
 		s.numPixels_ = 0;
 		s.yHistogram.fill(0);
+		s.afSharpness.fill(0);
+		s.afSamples.fill(0);
 	}
 }
 
@@ -426,7 +457,13 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
 		sharedStats_->numPixels_ = 0;
 		sharedStats_->yHistogram.fill(0);
+		sharedStats_->afSharpness.fill(0);
+		sharedStats_->afSamples.fill(0);
 		for (const auto &s : stats_) {
+			for (unsigned int j = 0; j < s.afSharpness.size(); j++) {
+				sharedStats_->afSharpness[j] += s.afSharpness[j];
+				sharedStats_->afSamples[j] += s.afSamples[j];
+			}
 			sharedStats_->sum_ += s.sum_;
 			sharedStats_->numPixels_ += s.numPixels_;
 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
@@ -605,6 +642,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
 		}
 
 		/* linePointers[0] is not used by any stats0_ functions */
+		afRow_ = y * SwIspStats::kAfGrid / window_.height;
 		linePointers[1] = src;
 		linePointers[2] = src + stride_;
 		(this->*stats0_)(linePointers, stats_[0]);

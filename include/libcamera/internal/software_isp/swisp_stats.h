@@ -56,6 +56,22 @@ struct SwIspStats {
 	 * \brief A histogram of luminance values of all the sampled pixels
 	 */
 	Histogram yHistogram;
+	/**
+	 * \brief Focus statistics grid size (zones per side)
+	 */
+	static constexpr unsigned int kAfGrid = 5;
+	/**
+	 * \brief Sum of squared green gradients per zone, row-major
+	 *
+	 * Larger means more fine detail, i.e. a sharper image in that zone. Only
+	 * computed for the formats whose stats function fills it; all zeros
+	 * otherwise.
+	 */
+	std::array<uint64_t, kAfGrid * kAfGrid> afSharpness;
+	/**
+	 * \brief Number of samples accumulated in each \a afSharpness zone
+	 */
+	std::array<uint32_t, kAfGrid * kAfGrid> afSamples;
 };
 
 } /* namespace libcamera */

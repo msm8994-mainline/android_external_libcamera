@@ -67,6 +67,7 @@ public:
 		    y >= (window_.y + window_.height))
 			return;
 
+		afRow_ = (y - window_.y) * SwIspStats::kAfGrid / window_.height;
 		(this->*stats0_)(src, stats_[statsBufferIndex]);
 	}
 
@@ -120,6 +121,7 @@ private:
 	unsigned int xShift_;
 	unsigned int stride_;
 	unsigned int sumShift_;
+	unsigned int afRow_ = 0;
 
 	std::vector<SwIspStats> stats_;
 	SharedMemObject<SwIspStats> sharedStats_;
