@@ -37,3 +37,32 @@ prebuilt_etc {
     filename_from_src: true,
     sub_dir: "libcamera/ipa/softisp",
 }
+
+// Qualcomm CAMSS VFE 4.6 hardware ISP
+cc_library_shared {
+    name: "ipa_camss",
+    vendor: true,
+    relative_install_path: "libcamera",
+    defaults: [
+        "libcamera_default_flags",
+    ],
+    srcs: [
+        "libipa/*.cpp",
+        "camss/*.cpp",
+        "camss/algorithms/*.cpp",
+    ],
+    local_include_dirs: [
+        "camss",
+        ".",
+    ],
+    include_dirs: [
+        "external/libcamera/include/libcamera",
+        "external/libcamera/include/libcamera/ipa",
+    ],
+    header_libs: [
+        "libcamera_includes",
+    ],
+    shared_libs: [
+        "libcamera",
+    ],
+}

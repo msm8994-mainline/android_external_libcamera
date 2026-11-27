@@ -1,0 +1,278 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Qualcomm CAMSS VFE 4.6 hardware ISP image processing algorithms
+ */
+
+#include <map>
+#include <string.h>
+#include <vector>
+
+#include <linux/v4l2-controls.h>
+
+#include <libcamera/base/file.h>
+#include <libcamera/base/log.h>
+
+#include <libcamera/control_ids.h>
+#include <libcamera/ipa/camss_ipa_interface.h>
+#include <libcamera/ipa/ipa_interface.h>
+#include <libcamera/ipa/ipa_module_info.h>
+
+#include "libcamera/internal/mapped_framebuffer.h"
+#include "libcamera/internal/yaml_parser.h"
+
+#include "algorithms/algorithm.h"
+#include "libipa/agc.h"
+#include "libipa/camera_sensor_helper.h"
+
+#include "ipa_context.h"
+#include "params.h"
+#include "stats.h"
+
+namespace libcamera {
+
+LOG_DEFINE_CATEGORY(IPACamss)
+
+namespace ipa::camss {
+
+/* Maximum number of frame contexts to be held */
+static constexpr uint32_t kMaxFrameContexts = 16;
+
+class IPACamss : public IPACamssInterface, public Module
+{
+public:
+	IPACamss();
+
+	int init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+		 const ControlInfoMap &sensorControls,
+		 const ControlInfoMap &lensControls,
+		 ControlInfoMap *ipaControls) override;
+	int start() override;
+	void stop() override;
+	int configure(const IPAConfigInfo &ipaConfig,
+		      ControlInfoMap *ipaControls) override;
+	void mapBuffers(const std::vector<IPABuffer> &buffers) override;
+	void unmapBuffers(const std::vector<unsigned int> &ids) override;
+	void queueRequest(const uint32_t frame, const ControlList &controls) override;
+	void computeParams(const uint32_t frame, const uint32_t bufferId) override;
+	void processStats(const uint32_t frame, const uint32_t bufferId,
+			  const ControlList &sensorControls) override;
+
+protected:
+	std::string logPrefix() const override;
+
+private:
+	void updateControls(ControlInfoMap *ipaControls);
+	void setControls(const uint32_t frame, const IPAFrameContext &frameContext);
+
+	std::map<unsigned int, MappedFrameBuffer> buffers_;
+
+	struct IPAContext context_;
+};
+
+IPACamss::IPACamss()
+	: context_(kMaxFrameContexts)
+{
+}
+
+std::string IPACamss::logPrefix() const
+{
+	return "camss";
+}
+
+int IPACamss::init(const IPASettings &settings,
+		   const IPACameraSensorInfo &sensorInfo,
+		   const ControlInfoMap &sensorControls,
+		   const ControlInfoMap &lensControls,
+		   ControlInfoMap *ipaControls)
+{
+	context_.sensorInfo = sensorInfo;
+	context_.sensorControls = sensorControls;
+	context_.lensControls = lensControls;
+
+	context_.camHelper = CameraSensorHelperFactoryBase::create(settings.sensorModel);
+	if (!context_.camHelper) {
+		LOG(IPACamss, Error)
+			<< "Failed to create camera sensor helper for "
+			<< settings.sensorModel;
+		return -ENODEV;
+	}
+
+	File file(settings.configurationFile);
+	if (!file.open(File::OpenModeFlag::ReadOnly)) {
+		int ret = file.error();
+		LOG(IPACamss, Error)
+			<< "Failed to open configuration file "
+			<< settings.configurationFile << ": " << strerror(-ret);
+		return ret;
+	}
+
+	std::unique_ptr<ValueNode> data = YamlParser::parse(file);
+	if (!data)
+		return -EINVAL;
+
+	if (!data->contains("algorithms")) {
+		LOG(IPACamss, Error) << "Tuning file doesn't contain any algorithm";
+		return -EINVAL;
+	}
+
+	const std::string &path = settings.configurationFile;
+	size_t slash = path.rfind('/');
+	context_.tuningDir = slash == std::string::npos ? "." : path.substr(0, slash);
+
+	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+	if (ret)
+		return ret;
+
+	updateControls(ipaControls);
+
+	return 0;
+}
+
+int IPACamss::start()
+{
+	return 0;
+}
+
+void IPACamss::stop()
+{
+	context_.frameContexts.clear();
+}
+
+void IPACamss::updateControls(ControlInfoMap *ipaControls)
+{
+	ControlInfoMap::Map ctrlMap;
+
+	ctrlMap.insert(context_.ctrlMap.begin(), context_.ctrlMap.end());
+	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
+}
+
+int IPACamss::configure(const IPAConfigInfo &ipaConfig,
+			ControlInfoMap *ipaControls)
+{
+	context_.sensorControls = ipaConfig.sensorControls;
+	context_.lensControls = ipaConfig.lensControls;
+	context_.sensorInfo = ipaConfig.sensorInfo;
+
+	/* Clear the IPA context before the streaming session. */
+	context_.configuration = {};
+	context_.activeState = {};
+	context_.frameContexts.clear();
+
+	const IPACameraSensorInfo &info = ipaConfig.sensorInfo;
+
+	context_.configuration.sensor.outputSize = info.outputSize;
+	context_.configuration.sensor.analogCrop = info.analogCrop;
+	context_.configuration.mode = std::to_string(info.outputSize.width) + "x" +
+				      std::to_string(info.outputSize.height);
+	context_.configuration.outputSize = ipaConfig.outputSize;
+	context_.configuration.inputCrop = ipaConfig.inputCrop;
+	context_.configuration.lens = !ipaConfig.lensControls.empty();
+
+	for (const auto &a : algorithms()) {
+		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		int ret = algo->configure(context_, info);
+		if (ret)
+			return ret;
+	}
+
+	updateControls(ipaControls);
+
+	return 0;
+}
+
+void IPACamss::mapBuffers(const std::vector<IPABuffer> &buffers)
+{
+	for (const IPABuffer &buffer : buffers) {
+		const FrameBuffer fb(buffer.planes);
+		buffers_.emplace(buffer.id,
+				 MappedFrameBuffer(&fb, MappedFrameBuffer::MapFlag::ReadWrite));
+	}
+}
+
+void IPACamss::unmapBuffers(const std::vector<unsigned int> &ids)
+{
+	for (unsigned int id : ids)
+		buffers_.erase(id);
+}
+
+void IPACamss::queueRequest(const uint32_t frame, const ControlList &controls)
+{
+	IPAFrameContext &frameContext = context_.frameContexts.alloc(frame);
+
+	for (const auto &a : algorithms()) {
+		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		algo->queueRequest(context_, frame, frameContext, controls);
+	}
+}
+
+void IPACamss::computeParams(const uint32_t frame, const uint32_t bufferId)
+{
+	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+	Vfe46Params params(buffers_.at(bufferId).planes()[0]);
+
+	for (const auto &algo : algorithms())
+		algo->prepare(context_, frame, frameContext, &params);
+
+	paramsComputed.emit(frame, params.bytesused());
+}
+
+void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
+			    const ControlList &sensorControls)
+{
+	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+	Vfe46Stats stats(buffers_.at(bufferId).planes()[0]);
+
+	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
+		agc::extractControls(sensorControls, context_.camHelper.get());
+
+	ControlList metadata(controls::controls);
+
+	for (const auto &a : algorithms()) {
+		Algorithm *algo = static_cast<Algorithm *>(a.get());
+
+		algo->process(context_, frame, frameContext, &stats, metadata);
+	}
+
+	setControls(frame, frameContext);
+
+	metadataReady.emit(frame, metadata);
+}
+
+void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameContext)
+{
+	ControlList ctrls(context_.sensorControls);
+	agc::prepareControls(ctrls, context_.camHelper.get(),
+			     frameContext.agc.exposure, frameContext.agc.gain);
+	if (frameContext.agc.vblank && context_.sensorControls.count(V4L2_CID_VBLANK))
+		ctrls.set(V4L2_CID_VBLANK, static_cast<int32_t>(frameContext.agc.vblank));
+
+	ControlList lensCtrls(context_.lensControls);
+	if (context_.configuration.lens)
+		lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE,
+			      static_cast<int32_t>(context_.activeState.af.position));
+
+	setSensorControls.emit(frame, ctrls, lensCtrls);
+}
+
+} /* namespace ipa::camss */
+
+/*
+ * External IPA module interface
+ */
+extern "C" {
+const struct IPAModuleInfo ipaModuleInfo = {
+	IPA_MODULE_API_VERSION,
+	1,
+	"camss",
+};
+
+IPAInterface *ipaCreate()
+{
+	return new ipa::camss::IPACamss();
+}
+
+} /* extern "C" */
+
+} /* namespace libcamera */
