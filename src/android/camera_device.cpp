@@ -29,11 +29,14 @@
 
 #include "system/graphics.h"
 
+#include "libcamera/internal/formats.h"
+
 #include "camera_buffer.h"
 #include "camera_hal_config.h"
 #include "camera_hal_manager.h"
 #include "camera_ops.h"
 #include "camera_request.h"
+#include "frame_buffer_allocator.h"
 #include "hal_framebuffer.h"
 
 using namespace libcamera;
@@ -793,29 +796,8 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 	}
 
 	sortCamera3StreamConfigs(streamConfigs, jpegStream);
-	for (const auto &streamConfig : streamConfigs) {
+	for (const auto &streamConfig : streamConfigs)
 		config->addConfiguration(streamConfig.config);
-
-		CameraStream *sourceStream = nullptr;
-		for (auto &stream : streamConfig.streams) {
-			streams_.emplace_back(this, config.get(), stream.type,
-					      stream.stream, sourceStream,
-					      config->size() - 1);
-			stream.stream->priv = static_cast<void *>(&streams_.back());
-
-			/*
-			 * The streamConfig.streams vector contains as its first
-			 * element a Direct (or Internal) stream, and then an
-			 * optional set of Mapped streams derived from the
-			 * Direct stream. Cache the Direct stream pointer, to
-			 * be used when constructing the subsequent mapped
-			 * streams.
-			 */
-			if (stream.type == CameraStream::Type::Direct ||
-			    stream.type == CameraStream::Type::Internal)
-				sourceStream = &streams_.back();
-		}
-	}
 
 	switch (config->validate()) {
 	case CameraConfiguration::Valid:
@@ -823,7 +805,7 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 	case CameraConfiguration::Adjusted: {
 		LOG(HAL, Info) << "Camera configuration adjusted";
 
-		bool sameStreams = true;
+		bool sameStreams = config->size() == streamConfigs.size();
 		for (const auto &[i, cfg] : utils::enumerate(*config)) {
 			LOG(HAL, Info) << " - " << cfg.toString();
 			sameStreams &= cfg.size == streamConfigs[i].config.size &&
@@ -839,6 +821,46 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 	case CameraConfiguration::Invalid:
 		LOG(HAL, Info) << "Camera configuration invalid";
 		return -EINVAL;
+	}
+
+	for (unsigned int index = 0; index < streamConfigs.size(); index++) {
+		const StreamConfiguration &cfg = config->at(index);
+
+		CameraStream *sourceStream = nullptr;
+		for (auto &stream : streamConfigs[index].streams) {
+			CameraStream::Type type = stream.type;
+
+			/*
+			 * The camera can only write to Android's buffers if
+			 * gralloc lays them out as the camera writes. If not,
+			 * the camera writes to buffers of the HAL, copied to
+			 * Android's by the YUV post-processor.
+			 */
+			if (type == CameraStream::Type::Direct &&
+			    !androidLayoutMatches(stream.stream, cfg)) {
+				LOG(HAL, Info) << "Android buffers for " << cfg.toString()
+					       << " are laid out unlike the camera's:"
+					       << " copying the frames";
+				type = CameraStream::Type::Internal;
+				stream.stream->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
+			}
+
+			streams_.emplace_back(this, config.get(), type,
+					      stream.stream, sourceStream, index);
+			stream.stream->priv = static_cast<void *>(&streams_.back());
+
+			/*
+			 * The streamConfig.streams vector contains as its first
+			 * element a Direct (or Internal) stream, and then an
+			 * optional set of Mapped streams derived from the
+			 * Direct stream. Cache the Direct stream pointer, to
+			 * be used when constructing the subsequent mapped
+			 * streams.
+			 */
+			if (type == CameraStream::Type::Direct ||
+			    type == CameraStream::Type::Internal)
+				sourceStream = &streams_.back();
+		}
 	}
 
 	/*
@@ -867,6 +889,59 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 
 	config_ = std::move(config);
 	return 0;
+}
+
+/*
+ * Whether gralloc lays out buffers for an Android stream as the camera
+ * writes the libcamera stream: the same strides, the planes one after the
+ * other from the start, each large enough. Probed once per stream geometry
+ * and usage, with a buffer allocated and freed at once. A layout gralloc
+ * can't report is assumed to match, as nothing else could be done with it.
+ */
+bool CameraDevice::androidLayoutMatches(const camera3_stream_t *stream,
+					const StreamConfiguration &cfg)
+{
+	const LayoutKey key{ stream->width, stream->height, stream->format,
+			     stream->usage, cfg.pixelFormat.fourcc(), cfg.stride };
+	auto it = layoutMatches_.find(key);
+	if (it != layoutMatches_.end())
+		return it->second;
+
+	const Size size(stream->width, stream->height);
+	const PixelFormatInfo &info = PixelFormatInfo::info(cfg.pixelFormat);
+
+	PlatformFrameBufferAllocator allocator(this);
+	auto layouts = allocator.probeLayout(stream->format, size, stream->usage);
+
+	bool matches;
+	if (!layouts) {
+		LOG(HAL, Warning) << "No buffer layout for " << size
+				  << " " << utils::hex(stream->format)
+				  << ": using Android's buffers directly";
+		matches = true;
+	} else if (!info.isValid() || layouts->size() != info.numPlanes() ||
+		   cfg.size != size) {
+		matches = false;
+	} else {
+		matches = true;
+		unsigned int offset = 0;
+		for (unsigned int i = 0; i < info.numPlanes(); i++) {
+			const unsigned int stride = cfg.stride * info.stride(size.width, i, 1) /
+						    info.stride(size.width, 0, 1);
+			const unsigned int planeSize = info.planeSize(size.height, i, stride);
+			const auto &layout = (*layouts)[i];
+
+			if (layout.offset != offset || layout.stride != stride ||
+			    layout.size < planeSize)
+				matches = false;
+
+			offset += planeSize;
+		}
+	}
+
+	layoutMatches_[key] = matches;
+
+	return matches;
 }
 
 std::unique_ptr<HALFrameBuffer>

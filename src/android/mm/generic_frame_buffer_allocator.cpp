@@ -17,6 +17,7 @@
 
 #include <hardware/camera3.h>
 #include <ui/GraphicBufferAllocator.h>
+#include <ui/GraphicBufferMapper.h>
 #include <utils/Errors.h>
 
 #include "../camera_device.h"
@@ -84,6 +85,9 @@ public:
 	std::unique_ptr<HALFrameBuffer>
 	allocate(int halPixelFormat, const libcamera::Size &size, uint32_t usage);
 
+	std::optional<std::vector<PlatformFrameBufferAllocator::PlaneLayout>>
+	probeLayout(int halPixelFormat, const libcamera::Size &size, uint64_t usage);
+
 private:
 	const CameraDevice *const cameraDevice_;
 	const struct hw_module_t *hardwareModule_;
@@ -135,6 +139,45 @@ PlatformFrameBufferAllocator::Private::allocate(int halPixelFormat,
 		std::make_unique<GenericFrameBufferData>(
 			allocDevice_, handle, planes),
 		handle);
+}
+
+std::optional<std::vector<PlatformFrameBufferAllocator::PlaneLayout>>
+PlatformFrameBufferAllocator::Private::probeLayout(int halPixelFormat,
+						   const libcamera::Size &size,
+						   uint64_t usage)
+{
+	uint32_t stride = 0;
+	buffer_handle_t handle = nullptr;
+
+	android::status_t status = allocDevice_.allocate(size.width, size.height, halPixelFormat,
+							 1 /*layerCount*/, usage, &handle, &stride,
+							 "libcameraHALProbe");
+	if (status != android::NO_ERROR || !handle) {
+		LOG(HAL, Warning) << "Failed to allocate a " << size
+				  << " layout probe buffer: " << status;
+		return std::nullopt;
+	}
+
+	std::optional<std::vector<PlatformFrameBufferAllocator::PlaneLayout>> result;
+	std::vector<android::ui::PlaneLayout> layouts;
+	if (android::GraphicBufferMapper::get().getPlaneLayouts(handle, &layouts) == android::OK) {
+		result.emplace();
+		for (const auto &layout : layouts) {
+			if (layout.offsetInBytes < 0 || layout.strideInBytes <= 0 ||
+			    layout.totalSizeInBytes <= 0) {
+				result.reset();
+				break;
+			}
+
+			result->push_back({ static_cast<unsigned int>(layout.offsetInBytes),
+					    static_cast<unsigned int>(layout.strideInBytes),
+					    static_cast<unsigned int>(layout.totalSizeInBytes) });
+		}
+	}
+
+	allocDevice_.free(handle);
+
+	return result;
 }
 
 PUBLIC_FRAME_BUFFER_ALLOCATOR_IMPLEMENTATION

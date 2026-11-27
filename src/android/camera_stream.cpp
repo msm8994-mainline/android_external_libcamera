@@ -151,11 +151,16 @@ int CameraStream::configure()
 
 	allocator_ = std::make_unique<PlatformFrameBufferAllocator>(cameraDevice_);
 
-	/* Only the HAL reads converted streams: map them cached, unlike gralloc. */
-	if (type_ != Type::Direct && needConversion_) {
-		auto heap = std::make_unique<DmaBufAllocator>(
-			DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
-			DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap);
+	/*
+	 * Only the HAL reads the buffers of streams it processes: map them
+	 * cached, unlike gralloc, and lay them out as the camera writes.
+	 */
+	if (type_ != Type::Direct) {
+		DmaBufAllocator::DmaBufAllocatorFlags heaps =
+			DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap;
+		if (needConversion_)
+			heaps |= DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap;
+		auto heap = std::make_unique<DmaBufAllocator>(heaps);
 		if (heap->isValid())
 			dmaHeap_ = std::move(heap);
 	}

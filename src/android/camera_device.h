@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <tuple>
 #include <vector>
 
 #include <hardware/camera3.h>
@@ -90,6 +91,8 @@ private:
 	createFrameBuffer(const buffer_handle_t camera3buffer,
 			  libcamera::PixelFormat pixelFormat,
 			  const libcamera::Size &size);
+	bool androidLayoutMatches(const camera3_stream_t *stream,
+				  const libcamera::StreamConfiguration &cfg);
 	void abortRequest(Camera3RequestDescriptor *descriptor) const;
 	bool isValidRequest(camera3_capture_request_t *request) const;
 	void notifyShutter(uint32_t frameNumber, uint64_t timestamp);
@@ -118,6 +121,11 @@ private:
 	const camera3_callback_ops_t *callbacks_;
 
 	std::vector<CameraStream> streams_;
+
+	/* Width, height, HAL format, usage, libcamera format and stride */
+	using LayoutKey = std::tuple<uint32_t, uint32_t, int, uint64_t,
+				     uint32_t, unsigned int>;
+	std::map<LayoutKey, bool> layoutMatches_;
 
 	libcamera::Mutex descriptorsMutex_ LIBCAMERA_TSA_ACQUIRED_AFTER(stateMutex_);
 	std::queue<std::unique_ptr<Camera3RequestDescriptor>> descriptors_

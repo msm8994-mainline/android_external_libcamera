@@ -11,6 +11,7 @@
 
 #include <libyuv/convert.h>
 #include <libyuv/convert_from_argb.h>
+#include <libyuv/planar_functions.h>
 #include <libyuv/scale.h>
 #include <libyuv/scale_argb.h>
 
@@ -101,6 +102,21 @@ void PostProcessorYuv::process(Camera3RequestDescriptor::StreamBuffer *streamBuf
 	int ret = 0;
 	switch (sourceFormat_) {
 	case formats::NV12:
+		/* Same size: a plain copy, honouring both buffer layouts */
+		if (sourceSize_ == destinationSize_) {
+			ret = libyuv::NV12Copy(sourceMapped.planes()[0].data(),
+					       sourceStride_[0],
+					       sourceMapped.planes()[1].data(),
+					       sourceStride_[1],
+					       destination->plane(0).data(),
+					       destination->stride(0),
+					       destination->plane(1).data(),
+					       destination->stride(1),
+					       destinationSize_.width,
+					       destinationSize_.height);
+			break;
+		}
+
 		ret = libyuv::NV12Scale(sourceMapped.planes()[0].data(),
 					sourceStride_[0],
 					sourceMapped.planes()[1].data(),

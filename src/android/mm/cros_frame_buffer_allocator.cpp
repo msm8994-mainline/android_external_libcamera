@@ -50,6 +50,14 @@ public:
 
 	std::unique_ptr<HALFrameBuffer>
 	allocate(int halPixelFormat, const libcamera::Size &size, uint32_t usage);
+
+	std::optional<std::vector<PlatformFrameBufferAllocator::PlaneLayout>>
+	probeLayout([[maybe_unused]] int halPixelFormat,
+		    [[maybe_unused]] const libcamera::Size &size,
+		    [[maybe_unused]] uint64_t usage)
+	{
+		return std::nullopt;
+	}
 };
 
 std::unique_ptr<HALFrameBuffer>

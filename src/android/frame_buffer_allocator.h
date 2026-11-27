@@ -9,6 +9,8 @@
 #define __ANDROID_FRAME_BUFFER_ALLOCATOR_H__
 
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include <libcamera/base/class.h>
 
@@ -34,6 +36,19 @@ public:
 	 */
 	std::unique_ptr<HALFrameBuffer> allocate(
 		int halPixelFormat, const libcamera::Size &size, uint32_t usage);
+
+	struct PlaneLayout {
+		unsigned int offset;
+		unsigned int stride;
+		unsigned int size;
+	};
+
+	/*
+	 * The plane layout the platform allocator gives a buffer of this
+	 * format, size and usage, or std::nullopt if it can't tell.
+	 */
+	std::optional<std::vector<PlaneLayout>> probeLayout(
+		int halPixelFormat, const libcamera::Size &size, uint64_t usage);
 };
 
 #define PUBLIC_FRAME_BUFFER_ALLOCATOR_IMPLEMENTATION			\
@@ -51,6 +66,13 @@ PlatformFrameBufferAllocator::allocate(int halPixelFormat,		\
 				       uint32_t usage)			\
 {									\
 	return _d()->allocate(halPixelFormat, size, usage);		\
+}									\
+std::optional<std::vector<PlatformFrameBufferAllocator::PlaneLayout>>	\
+PlatformFrameBufferAllocator::probeLayout(int halPixelFormat,		\
+					  const libcamera::Size &size,	\
+					  uint64_t usage)		\
+{									\
+	return _d()->probeLayout(halPixelFormat, size, usage);		\
 }
 
 #endif /* __ANDROID_FRAME_BUFFER_ALLOCATOR_H__ */
