@@ -1081,6 +1081,23 @@ int CameraCapabilities::initializeStaticMetadata()
 	std::vector<uint8_t> availableAfModes = {
 		ANDROID_CONTROL_AF_MODE_OFF,
 	};
+	auto afModeInfo = controlsInfo.find(controls::AfMode.id());
+	afSupported_ = afModeInfo != controlsInfo.end();
+	if (afSupported_) {
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_AUTO);
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+		availableAfModes.push_back(ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+
+		auto lensInfo = controlsInfo.find(controls::LensPosition.id());
+		minFocusDistance_ = lensInfo != controlsInfo.end()
+				  ? lensInfo->second.max().get<float>() : 10.0f;
+
+		availableRequestKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
+		availableRequestKeys_.insert(ANDROID_LENS_FOCUS_DISTANCE);
+		availableResultKeys_.insert(ANDROID_CONTROL_AF_REGIONS);
+		availableResultKeys_.insert(ANDROID_LENS_FOCUS_DISTANCE);
+		availableCharacteristicsKeys_.insert(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AF_AVAILABLE_MODES,
 				  availableAfModes);
 
@@ -1113,7 +1130,7 @@ int CameraCapabilities::initializeStaticMetadata()
 				  availableAwbModes);
 
 	std::vector<int32_t> availableMaxRegions = {
-		0, 0, 0,
+		0, 0, afSupported_ ? 1 : 0,
 	};
 	staticMetadata_->addEntry(ANDROID_CONTROL_MAX_REGIONS,
 				  availableMaxRegions);
@@ -1401,13 +1418,20 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
 				  opticalStabilizations);
 
-	float hypeFocalDistance = 0;
+	/* Fixed-focus lenses report 0; with AF, a typical phone module value */
+	float hypeFocalDistance = afSupported_ ? 0.5f : 0.0f;
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE,
 				  hypeFocalDistance);
 
-	float minFocusDistance = 0;
+	float minFocusDistance = minFocusDistance_;
 	staticMetadata_->addEntry(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE,
 				  minFocusDistance);
+
+	if (afSupported_) {
+		uint8_t calibration = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE;
+		staticMetadata_->addEntry(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
+					  calibration);
+	}
 
 	/* Noise reduction modes. */
 	{
@@ -1727,7 +1751,8 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplatePreview() con
 	requestTemplate->addEntry(ANDROID_CONTROL_AE_ANTIBANDING_MODE,
 				  aeAntibandingMode);
 
-	uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
+	uint8_t afMode = afSupported_ ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE
+				      : ANDROID_CONTROL_AF_MODE_OFF;
 	requestTemplate->addEntry(ANDROID_CONTROL_AF_MODE, afMode);
 
 	uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
@@ -1804,6 +1829,11 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateVideo() const
 	 */
 	previewTemplate->updateEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
 				     entry.data.i32 + 2, 2);
+
+	if (afSupported_) {
+		uint8_t afMode = ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+		previewTemplate->updateEntry(ANDROID_CONTROL_AF_MODE, afMode);
+	}
 
 	return previewTemplate;
 }

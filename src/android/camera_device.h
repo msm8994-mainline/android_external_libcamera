@@ -132,4 +132,7 @@ private:
 	int orientation_;
 
 	CameraMetadata lastSettings_;
+
+	uint8_t afMode_ = 0;
+	bool afLocked_ = false;
 };

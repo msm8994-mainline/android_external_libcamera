@@ -73,6 +73,10 @@ public:
 	std::vector<StreamBuffer> buffers_;
 
 	CameraMetadata settings_;
+
+	/* Android AF mode and continuous-AF lock in effect for this request */
+	uint8_t afMode_ = 0;
+	bool afLocked_ = false;
 	std::unique_ptr<libcamera::Request> request_;
 	std::unique_ptr<CameraMetadata> resultMetadata_;
 

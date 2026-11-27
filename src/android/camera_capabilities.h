@@ -88,4 +88,7 @@ private:
 	std::set<int32_t> availableCharacteristicsKeys_;
 	std::set<int32_t> availableRequestKeys_;
 	std::set<int32_t> availableResultKeys_;
+
+	bool afSupported_ = false;
+	float minFocusDistance_ = 0.0f;
 };
