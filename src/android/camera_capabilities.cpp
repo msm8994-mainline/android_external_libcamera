@@ -48,7 +48,19 @@ const std::vector<Size> camera3Resolutions = {
 	{ 1280, 720 },
 	{ 1280, 960 },
 	{ 1600, 1200 },
-	{ 1920, 1080 }
+	{ 1920, 1080 },
+	/*
+	 * Larger 4:3 and 16:9 sizes, as phone cameras list them (the OnePlus 2
+	 * vendor HAL offered these): apps pick the largest size of the aspect
+	 * ratio they want, and the sensor's own maximum is rarely an exact
+	 * ratio once the software ISP has trimmed its borders.
+	 */
+	{ 2048, 1536 },
+	{ 2560, 1440 },
+	{ 2592, 1944 },
+	{ 3264, 2448 },
+	{ 3840, 2160 },
+	{ 4160, 3120 },
 };
 
 /*
@@ -529,7 +541,10 @@ int CameraCapabilities::initializeStreamConfigurations()
 	std::vector<Size> cameraResolutions;
 	std::copy_if(camera3Resolutions.begin(), camera3Resolutions.end(),
 		     std::back_inserter(cameraResolutions),
-		     [&](const Size &res) { return res < maxRes; });
+		     [&](const Size &res) {
+			     return res.width <= maxRes.width &&
+				    res.height <= maxRes.height;
+		     });
 
 	/*
 	 * The Camera3 specification suggests adding 1/2 and 1/4 of the maximum
