@@ -24,24 +24,32 @@ constexpr float kDefaultSaturation = 1.0f;
 
 LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
 
-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
+int Adjust::init(IPAContext &context, const ValueNode &tuningData)
 {
+	gamma_ = tuningData["gamma"].get<float>().value_or(kDefaultGamma);
+	contrast_ = tuningData["contrast"].get<float>().value_or(kDefaultContrast);
+	saturation_ = tuningData["saturation"].get<float>().value_or(kDefaultSaturation);
+
 	context.ctrlMap[&controls::Gamma] =
-		ControlInfo(0.1f, 10.0f, kDefaultGamma);
+		ControlInfo(0.1f, 10.0f, gamma_);
 	context.ctrlMap[&controls::Contrast] =
-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
+		ControlInfo(0.0f, 2.0f, contrast_);
 	if (context.ccmEnabled)
 		context.ctrlMap[&controls::Saturation] =
-			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
+			ControlInfo(0.0f, 2.0f, saturation_);
 	return 0;
 }
 
 int Adjust::configure(IPAContext &context,
 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
 {
-	context.activeState.knobs.gamma = kDefaultGamma;
+	context.activeState.knobs.gamma = gamma_;
 	context.activeState.knobs.contrast = std::optional<float>();
+	if (contrast_ != kDefaultContrast)
+		context.activeState.knobs.contrast = contrast_;
 	context.activeState.knobs.saturation = std::optional<float>();
+	if (context.ccmEnabled && saturation_ != kDefaultSaturation)
+		context.activeState.knobs.saturation = saturation_;
 
 	return 0;
 }

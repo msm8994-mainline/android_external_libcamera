@@ -42,6 +42,10 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	float gamma_;
+	float contrast_;
+	float saturation_;
+
 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
 };
 
