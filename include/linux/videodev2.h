@@ -846,6 +846,10 @@ struct v4l2_pix_format {
 #define V4L2_META_FMT_SENSOR_DATA v4l2_fourcc('S', 'E', 'N', 'S') /* Sensor Ancillary metadata */
 #define V4L2_META_FMT_BCM2835_ISP_STATS v4l2_fourcc('B', 'S', 'T', 'A') /* BCM2835 ISP image statistics output */
 
+/* Vendor specific - used for MSM8994 VFE 4.6 ISP */
+#define V4L2_META_FMT_QCOM_VFE46_PARAMS v4l2_fourcc('Q', '4', '6', 'P') /* VFE 4.6 ISP records */
+#define V4L2_META_FMT_QCOM_VFE46_STATS v4l2_fourcc('Q', '4', '6', 'S') /* VFE 4.6 statistics */
+
 /* Vendor specific - used for RK_ISP1 camera sub-system */
 #define V4L2_META_FMT_RK_ISP1_PARAMS	v4l2_fourcc('R', 'K', '1', 'P') /* Rockchip ISP1 3A Parameters */
 #define V4L2_META_FMT_RK_ISP1_STAT_3A	v4l2_fourcc('R', 'K', '1', 'S') /* Rockchip ISP1 3A Statistics */
