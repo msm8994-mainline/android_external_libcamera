@@ -466,6 +466,31 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 				.hblankDelay = 2
 			},
 		} },
+		{ "ov5648", {
+			.unitCellSize = { 1400, 1400 },
+			.testPatternModes = {
+				{ controls::draft::TestPatternModeOff, 0 },
+				{ controls::draft::TestPatternModeColorBars, 2 },
+				/*
+				 * No corresponding test pattern mode for:
+				 * 1: "Random data"
+				 * 3: "Color bars with rolling bar"
+				 * 4: "Color squares"
+				 * 5: "Color squares with rolling bar"
+				 */
+			},
+			/*
+			 * Exposure and gain both latch at the second frame
+			 * start after the write, as on the OV5647 that shares
+			 * the timing core. \todo Measure on the OnePlus 2.
+			 */
+			.sensorDelays = {
+				.exposureDelay = 2,
+				.gainDelay = 2,
+				.vblankDelay = 2,
+				.hblankDelay = 2
+			},
+		} },
 		{ "ov5670", {
 			.unitCellSize = { 1120, 1120 },
 			.testPatternModes = {

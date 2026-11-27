@@ -808,6 +808,19 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("ov5647", CameraSensorHelperOv5647)
 
+class CameraSensorHelperOv5648 : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperOv5648()
+	{
+		/* BLC target 0x10 at 10 bits, set by the kernel driver */
+		blackLevel_ = 1024;
+		/* Real gain register 0x350a/0x350b, gain = code / 16 */
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 16 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("ov5648", CameraSensorHelperOv5648)
+
 class CameraSensorHelperOv5670 : public CameraSensorHelper
 {
 public:
