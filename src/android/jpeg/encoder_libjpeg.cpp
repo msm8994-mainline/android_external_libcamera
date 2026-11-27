@@ -143,6 +143,13 @@ void EncoderLibJpeg::compressNV(const std::vector<std::span<uint8_t>> &planes)
 	unsigned int c_stride = pixelFormatInfo_->stride(compress_.image_width, 1);
 
 	unsigned int horzSubSample = 2 * compress_.image_width / c_stride;
+
+	/* Lines padded by the camera, the same in both planes for NV formats */
+	if (stride_ > y_stride) {
+		c_stride = c_stride * stride_ / y_stride;
+		y_stride = stride_;
+	}
+
 	unsigned int vertSubSample = pixelFormatInfo_->planes[1].verticalSubSampling;
 
 	unsigned int c_inc = horzSubSample == 1 ? 2 : 0;
