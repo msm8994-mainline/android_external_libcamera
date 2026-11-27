@@ -774,8 +774,19 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		for (const Camera3StreamConfig &streamConfig : streamConfigs)
 			test->addConfiguration(streamConfig.config);
 
-		if (test->validate() == CameraConfiguration::Invalid &&
-		    deriveCamera3StreamConfigs(streamConfigs))
+		/*
+		 * A camera that can only produce fewer streams than requested
+		 * may either reject the configuration or adjust it by dropping
+		 * or resizing streams. Either way, derive them from one.
+		 */
+		CameraConfiguration::Status status = test->validate();
+		bool unusable = status == CameraConfiguration::Invalid ||
+				test->size() != streamConfigs.size();
+		for (unsigned int i = 0; !unusable && i < test->size(); i++)
+			unusable = test->at(i).size != streamConfigs[i].config.size ||
+				   test->at(i).pixelFormat != streamConfigs[i].config.pixelFormat;
+
+		if (unusable && deriveCamera3StreamConfigs(streamConfigs))
 			LOG(HAL, Info) << "Deriving all streams from one";
 	}
 
