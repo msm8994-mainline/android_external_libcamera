@@ -3,9 +3,11 @@
  * Pipeline handler for the Qualcomm CAMSS VFE 4.6 hardware ISP (MSM8994)
  *
  * Each sensor runs through its own csiphy -> csid -> ispif -> VFE PIX line,
- * which debayers, processes, scales and writes NV12 to the PIX video node.
- * The ISP blocks are programmed through the VFE parameters node and report
- * statistics through the VFE statistics node, both driven by the camss IPA.
+ * which debayers and processes the frame. Two output paths of the PIX line
+ * scale, crop and write NV12: the encoder path (msm_vfeN_pix, first stream)
+ * and the viewfinder path (msm_vfeN_pix_view, second stream). The ISP blocks
+ * are programmed through the VFE parameters node and report statistics
+ * through the VFE statistics node, both driven by the camss IPA.
  */
 
 #include <algorithm>
@@ -73,6 +75,9 @@ constexpr Size kCamssMinSize = { 160, 120 };
 constexpr unsigned int kCamssWidthAlign = 16;
 constexpr unsigned int kCamssHeightAlign = 2;
 
+/* NV12 line stride, as Android's gralloc (minigbm msm) lays out NV12 */
+constexpr unsigned int kCamssStrideAlign = 128;
+
 /* Largest downscale of the PIX scaler, per direction */
 constexpr unsigned int kCamssScalerRatioMax = 16;
 
@@ -89,7 +94,29 @@ constexpr unsigned int divRoundUp(uint64_t num, uint64_t den)
 	return (num + den - 1) / den;
 }
 
+uint64_t area(const Size &size)
+{
+	return static_cast<uint64_t>(size.width) * size.height;
+}
+
 } /* namespace */
+
+/* Output paths of the PIX line */
+enum CamssPathId : unsigned int {
+	kPathEnc = 0,
+	kPathView = 1,
+	kNumPaths = 2,
+};
+
+struct CamssPath {
+	std::unique_ptr<V4L2Subdevice> subdev;
+	std::unique_ptr<V4L2VideoDevice> video;
+	/* ispif -> subdev */
+	MediaLink *link = nullptr;
+	Stream stream;
+	/* Part of the current configuration */
+	bool enabled = false;
+};
 
 struct CamssFrameInfo {
 	Request *request;
@@ -116,7 +143,13 @@ public:
 	Size sensorSizeFor(const Size &output, unsigned int code) const;
 	Size maxOutputSize() const;
 
-	int enableRoute();
+	bool hasView() const { return paths_[kPathView].video != nullptr; }
+	CamssPath *pathOf(const Stream *stream);
+
+	int enableRoute(bool view);
+	int configurePath(CamssPath &path, const StreamConfiguration &cfg,
+			  const V4L2SubdeviceFormat &input, Rectangle *crop,
+			  Size *compose);
 	void updateControls(const ControlInfoMap &ipaControls);
 
 	CamssFrameInfo *prepareFrameInfo(Request *request);
@@ -140,15 +173,14 @@ public:
 	std::unique_ptr<V4L2Subdevice> csiphy_;
 	std::unique_ptr<V4L2Subdevice> csid_;
 	std::unique_ptr<V4L2Subdevice> ispif_;
-	std::unique_ptr<V4L2Subdevice> pix_;
-	std::unique_ptr<V4L2VideoDevice> video_;
 	std::unique_ptr<V4L2VideoDevice> params_;
 	std::unique_ptr<V4L2VideoDevice> stats_;
 
-	/* csiphy -> csid -> ispif -> vfe pix, disabled at probe */
-	std::vector<MediaLink *> route_;
+	/* Encoder path always, viewfinder path when the kernel has it */
+	CamssPath paths_[kNumPaths];
 
-	Stream stream_;
+	/* csiphy -> csid -> ispif, disabled at probe */
+	std::vector<MediaLink *> route_;
 
 	std::unique_ptr<ipa::camss::IPAProxyCamss> ipa_;
 	std::unique_ptr<DelayedControls> delayedCtrls_;
@@ -232,41 +264,79 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 	csiphy_ = std::make_unique<V4L2Subdevice>(csiphy);
 	csid_ = V4L2Subdevice::fromEntityName(media, "msm_csid" + i);
 	ispif_ = V4L2Subdevice::fromEntityName(media, "msm_ispif" + i);
-	pix_ = V4L2Subdevice::fromEntityName(media, vfe + "_pix");
-	video_ = V4L2VideoDevice::fromEntityName(media, vfe + "_video3");
 	params_ = V4L2VideoDevice::fromEntityName(media, vfe + "_isp_params");
 	stats_ = V4L2VideoDevice::fromEntityName(media, vfe + "_isp_stats");
-	if (!csid_ || !ispif_ || !pix_ || !video_ || !params_ || !stats_) {
+
+	CamssPath &enc = paths_[kPathEnc];
+	enc.subdev = V4L2Subdevice::fromEntityName(media, vfe + "_pix");
+	enc.video = V4L2VideoDevice::fromEntityName(media, vfe + "_video3");
+
+	if (!csid_ || !ispif_ || !enc.subdev || !enc.video || !params_ || !stats_) {
 		LOG(Camss, Error) << "Missing entities for " << vfe;
 		return -ENODEV;
 	}
 
-	for (V4L2Subdevice *sd : { csiphy_.get(), csid_.get(), ispif_.get(), pix_.get() }) {
+	/* Video node numbers depend on the kernel: find the path by name */
+	CamssPath &view = paths_[kPathView];
+	if (media->getEntityByName(vfe + "_pix_view")) {
+		view.subdev = V4L2Subdevice::fromEntityName(media, vfe + "_pix_view");
+		view.video = V4L2VideoDevice::fromEntityName(media, vfe + "_video4");
+		if (!view.subdev || !view.video) {
+			LOG(Camss, Warning) << "Incomplete viewfinder path on " << vfe;
+			view.subdev.reset();
+			view.video.reset();
+		}
+	}
+
+	for (V4L2Subdevice *sd : { csiphy_.get(), csid_.get(), ispif_.get() }) {
 		int ret = sd->open();
 		if (ret)
 			return ret;
 	}
 
-	for (V4L2VideoDevice *vd : { video_.get(), params_.get(), stats_.get() }) {
+	for (V4L2VideoDevice *vd : { params_.get(), stats_.get() }) {
 		int ret = vd->open();
 		if (ret)
 			return ret;
 	}
 
+	auto findLink = [&](const MediaEntity *source, const MediaEntity *sink) {
+		MediaLink *link = media->link(source->name(), kSourcePad,
+					      sink->name(), kSinkPad);
+		if (!link)
+			LOG(Camss, Error) << "No link " << source->name()
+					  << " -> " << sink->name();
+		return link;
+	};
+
 	const std::pair<const MediaEntity *, const MediaEntity *> hops[] = {
 		{ csiphy_->entity(), csid_->entity() },
 		{ csid_->entity(), ispif_->entity() },
-		{ ispif_->entity(), pix_->entity() },
 	};
 	for (const auto &[source, sink] : hops) {
-		MediaLink *link = media->link(source->name(), kSourcePad,
-					      sink->name(), kSinkPad);
-		if (!link) {
-			LOG(Camss, Error) << "No link " << source->name()
-					  << " -> " << sink->name();
+		MediaLink *link = findLink(source, sink);
+		if (!link)
 			return -ENODEV;
-		}
 		route_.push_back(link);
+	}
+
+	for (CamssPath &path : paths_) {
+		if (!path.video)
+			continue;
+
+		int ret = path.subdev->open();
+		if (ret)
+			return ret;
+
+		ret = path.video->open();
+		if (ret)
+			return ret;
+
+		path.link = findLink(ispif_->entity(), path.subdev->entity());
+		if (!path.link)
+			return -ENODEV;
+
+		path.video->bufferReady.connect(this, &CamssCameraData::imageBufferReady);
 	}
 
 	properties_ = sensor_->properties();
@@ -284,11 +354,10 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 
 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
 
-	video_->bufferReady.connect(this, &CamssCameraData::imageBufferReady);
 	params_->bufferReady.connect(this, &CamssCameraData::paramsBufferReady);
 	stats_->bufferReady.connect(this, &CamssCameraData::statsBufferReady);
 	/* Sensor controls are clocked by the PIX line frame starts */
-	pix_->frameStart.connect(delayedCtrls_.get(), &DelayedControls::applyControls);
+	enc.subdev->frameStart.connect(delayedCtrls_.get(), &DelayedControls::applyControls);
 
 	return 0;
 }
@@ -391,14 +460,40 @@ Size CamssCameraData::maxOutputSize() const
 						   kCamssHeightAlign);
 }
 
-/*
- * Enable this camera's csiphy -> csid -> ispif -> pix links, and drop any
- * other link into those sink pads. The other camera runs on its own csid,
- * ispif and VFE, so it is not affected.
- */
-int CamssCameraData::enableRoute()
+CamssPath *CamssCameraData::pathOf(const Stream *stream)
 {
-	for (MediaLink *link : route_) {
+	for (CamssPath &path : paths_) {
+		if (&path.stream == stream)
+			return &path;
+	}
+
+	return nullptr;
+}
+
+/*
+ * Enable this camera's csiphy -> csid -> ispif -> pix links, and ispif ->
+ * pix_view for a second stream, and drop any other link into those sink
+ * pads. The other camera runs on its own csid, ispif and VFE, so it is not
+ * affected. An enabled pix_view link needs valid formats on that path even
+ * for the PIX line to start, so it is disabled for a single stream.
+ */
+int CamssCameraData::enableRoute(bool view)
+{
+	MediaLink *viewLink = paths_[kPathView].link;
+	if (!view && viewLink && (viewLink->flags() & MEDIA_LNK_FL_ENABLED)) {
+		int ret = viewLink->setEnabled(false);
+		if (ret) {
+			LOG(Camss, Error) << "Failed to disable the viewfinder path";
+			return ret;
+		}
+	}
+
+	std::vector<MediaLink *> links = route_;
+	links.push_back(paths_[kPathEnc].link);
+	if (view)
+		links.push_back(viewLink);
+
+	for (MediaLink *link : links) {
 		for (MediaLink *other : link->sink()->links()) {
 			if (other == link || !(other->flags() & MEDIA_LNK_FL_ENABLED))
 				continue;
@@ -421,6 +516,120 @@ int CamssCameraData::enableRoute()
 			return ret;
 		}
 	}
+
+	return 0;
+}
+
+/*
+ * Feed one output path with the sensor frame, scale it to the smallest size
+ * of the sensor's aspect ratio that covers the output, then crop the output
+ * from its centre. The scaler does not upscale and downscales at most 16
+ * times.
+ */
+int CamssCameraData::configurePath(CamssPath &path, const StreamConfiguration &cfg,
+				   const V4L2SubdeviceFormat &input, Rectangle *crop,
+				   Size *compose)
+{
+	const std::string &name = path.subdev->entity()->name();
+	const Size output = cfg.size;
+	const Size sensorSize = input.size;
+	int ret;
+
+	V4L2SubdeviceFormat format = input;
+	ret = path.subdev->setFormat(kSinkPad, &format);
+	if (ret)
+		return ret;
+
+	if (format.code != input.code || format.size != sensorSize) {
+		LOG(Camss, Error) << name << " sink does not take " << input
+				  << ", gives " << format;
+		return -EINVAL;
+	}
+
+	Size scaled;
+	if (static_cast<uint64_t>(sensorSize.width) * output.height >=
+	    static_cast<uint64_t>(output.width) * sensorSize.height) {
+		scaled.height = output.height;
+		scaled.width = divRoundUp(static_cast<uint64_t>(sensorSize.width) * output.height,
+					  sensorSize.height);
+	} else {
+		scaled.width = output.width;
+		scaled.height = divRoundUp(static_cast<uint64_t>(sensorSize.height) * output.width,
+					   sensorSize.width);
+	}
+	scaled.expandTo({ divRoundUp(sensorSize.width, kCamssScalerRatioMax),
+			  divRoundUp(sensorSize.height, kCamssScalerRatioMax) });
+	scaled = scaled.alignedUpTo(2, 2).boundedTo(sensorSize);
+	scaled.width &= ~1U;
+
+	Rectangle composeRect{ 0, 0, scaled };
+	ret = path.subdev->setSelection(kSinkPad, V4L2_SEL_TGT_COMPOSE, &composeRect);
+	if (ret)
+		return ret;
+
+	if (composeRect.size() != scaled) {
+		LOG(Camss, Error) << name << " scaler gives " << composeRect
+				  << " for " << scaled;
+		return -EINVAL;
+	}
+
+	if (scaled.width < output.width || scaled.height < output.height) {
+		LOG(Camss, Error) << name << " scaler output " << scaled
+				  << " does not cover " << output;
+		return -EINVAL;
+	}
+
+	Rectangle outputCrop{ static_cast<int>((scaled.width - output.width) / 2),
+			      static_cast<int>((scaled.height - output.height) / 2),
+			      output };
+	Rectangle cropRect = outputCrop;
+	ret = path.subdev->setSelection(kSourcePad, V4L2_SEL_TGT_CROP, &cropRect);
+	if (ret)
+		return ret;
+
+	if (cropRect.size() != output) {
+		LOG(Camss, Error) << name << " crop gives " << cropRect
+				  << " for " << outputCrop;
+		return -EINVAL;
+	}
+
+	V4L2SubdeviceFormat sourceFormat;
+	sourceFormat.code = kPixOutputCode;
+	sourceFormat.size = output;
+	ret = path.subdev->setFormat(kSourcePad, &sourceFormat);
+	if (ret)
+		return ret;
+
+	if (sourceFormat.code != kPixOutputCode || sourceFormat.size != output) {
+		LOG(Camss, Error) << name << " source gives " << sourceFormat;
+		return -EINVAL;
+	}
+
+	const V4L2PixelFormat fourcc = path.video->toV4L2PixelFormat(cfg.pixelFormat);
+	V4L2DeviceFormat videoFormat;
+	videoFormat.fourcc = fourcc;
+	videoFormat.size = output;
+	videoFormat.planesCount = 1;
+	videoFormat.planes[0].bpl = cfg.stride;
+	videoFormat.planes[0].size = cfg.frameSize;
+	ret = path.video->setFormat(&videoFormat);
+	if (ret)
+		return ret;
+
+	if (videoFormat.size != output || videoFormat.fourcc != fourcc ||
+	    videoFormat.planes[0].bpl != cfg.stride ||
+	    videoFormat.planes[0].size != cfg.frameSize) {
+		LOG(Camss, Error) << path.video->deviceNode() << " gives "
+				  << videoFormat << ", stride "
+				  << videoFormat.planes[0].bpl << ", size "
+				  << videoFormat.planes[0].size << " for "
+				  << cfg.toString() << ", stride " << cfg.stride
+				  << ", size " << cfg.frameSize;
+		return -EINVAL;
+	}
+
+	*crop = outputCrop;
+	*compose = scaled;
 
 	return 0;
 }
@@ -491,7 +700,7 @@ void CamssCameraData::tryComplete(CamssFrameInfo *info, bool cancelled)
 	pipe()->completeRequest(request);
 }
 
-/* Requests whose image buffer never reached the video node */
+/* Requests whose image buffers never reached the video nodes */
 void CamssCameraData::cancelPending()
 {
 	while (!frameInfos_.empty()) {
@@ -515,10 +724,13 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 
 	bool cancelled = buffer->metadata().status == FrameMetadata::FrameCancelled;
 
-	/* The VFE stamps buffers at write-master done, the end of the frame */
-	if (!cancelled)
-		request->_d()->metadata().set(controls::SensorTimestamp,
-					      buffer->metadata().timestamp);
+	/*
+	 * The VFE stamps buffers at write-master done, the end of the frame,
+	 * whichever path wrote them.
+	 */
+	ControlList &metadata = request->_d()->metadata();
+	if (!cancelled && !metadata.contains(controls::SensorTimestamp.id()))
+		metadata.set(controls::SensorTimestamp, buffer->metadata().timestamp);
 
 	if (pipe()->completeBuffer(request, buffer))
 		tryComplete(info, cancelled);
@@ -601,29 +813,44 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 		info.metadataDone = true;
 	}
 
-	FrameBuffer *buffer = request->findBuffer(&stream_);
-	ret = video_->queueBuffer(buffer);
-	if (ret) {
-		LOG(Camss, Error) << "Failed to queue the image of frame " << frame;
-		buffer->_d()->cancel();
-		pipe()->completeBuffer(request, buffer);
-		tryComplete(&info);
-		return;
+	/* A request holds a buffer for either stream or for both */
+	bool failed = false;
+	for (const auto &[stream, buffer] : request->buffers()) {
+		CamssPath *path = pathOf(stream);
+		ret = path && path->enabled ? path->video->queueBuffer(buffer) : -EINVAL;
+		if (ret) {
+			LOG(Camss, Error) << "Failed to queue the image of frame "
+					  << frame << " for stream " << stream;
+			buffer->_d()->cancel();
+			pipe()->completeBuffer(request, buffer);
+			failed = true;
+		}
 	}
 
 	/*
 	 * The PIX line starts with the parameters queued so far as its
-	 * initial state, so the image node is only started once the first
-	 * request's parameters are in.
+	 * initial state, so the image nodes are only started once the first
+	 * request's parameters are in. The encoder node starts the PIX line
+	 * and goes first, even without a buffer; the viewfinder path only
+	 * runs beside it.
 	 */
 	if (!videoStreaming_) {
-		ret = video_->streamOn();
-		if (ret) {
-			LOG(Camss, Error) << "Failed to start the PIX video node";
-			return;
-		}
 		videoStreaming_ = true;
+		for (CamssPath &path : paths_) {
+			if (!path.enabled)
+				continue;
+
+			ret = path.video->streamOn();
+			if (ret) {
+				LOG(Camss, Error) << "Failed to start "
+						  << path.video->deviceNode();
+				break;
+			}
+		}
 	}
+
+	if (failed)
+		tryComplete(&info);
 }
 
 void CamssCameraData::metadataReady(unsigned int frame, const ControlList &metadata)
@@ -672,27 +899,42 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	if (orientation != requestedOrientation)
 		status = Adjusted;
 
-	/* One processed stream, from the PIX encoder output */
-	if (config_.size() > 1) {
-		config_.resize(1);
+	/* Processed streams from the encoder and the viewfinder paths */
+	const unsigned int maxStreams = data_->hasView() ? kNumPaths : 1;
+	if (config_.size() > maxStreams) {
+		config_.resize(maxStreams);
 		status = Adjusted;
 	}
 
-	StreamConfiguration &cfg = config_[0];
+	auto adjustSize = [&](StreamConfiguration &cfg, const Size &max) {
+		Size size = cfg.size.expandedTo(kCamssMinSize)
+				    .boundedTo(max)
+				    .alignedDownTo(kCamssWidthAlign, kCamssHeightAlign);
+		if (size != cfg.size) {
+			LOG(Camss, Debug) << "Size adjusted to " << size;
+			cfg.size = size;
+			status = Adjusted;
+		}
+	};
 
-	if (cfg.pixelFormat != formats::NV12) {
-		LOG(Camss, Debug) << "Format adjusted to " << formats::NV12;
-		cfg.pixelFormat = formats::NV12;
-		status = Adjusted;
+	for (StreamConfiguration &cfg : config_) {
+		if (cfg.pixelFormat != formats::NV12) {
+			LOG(Camss, Debug) << "Format adjusted to " << formats::NV12;
+			cfg.pixelFormat = formats::NV12;
+			status = Adjusted;
+		}
+
+		adjustSize(cfg, data_->maxOutputSize());
 	}
 
-	Size size = cfg.size.expandedTo(kCamssMinSize)
-			    .boundedTo(data_->maxOutputSize())
-			    .alignedDownTo(kCamssWidthAlign, kCamssHeightAlign);
-	if (size != cfg.size) {
-		LOG(Camss, Debug) << "Size adjusted to " << size;
-		cfg.size = size;
-		status = Adjusted;
+	/*
+	 * The largest stream (the first of equal ones) takes the encoder path
+	 * and picks the sensor mode, whatever the order of the streams.
+	 */
+	unsigned int enc = 0;
+	for (unsigned int i = 1; i < config_.size(); i++) {
+		if (area(config_[i].size) > area(config_[enc].size))
+			enc = i;
 	}
 
 	unsigned int code = data_->bayerCode();
@@ -701,30 +943,62 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 		return Invalid;
 	}
 
+	/*
+	 * The sensor mode must cover every stream, not only the largest: a
+	 * 4:3 viewfinder beside 16:9 video needs the lines of the full array.
+	 */
+	Size needed;
+	for (const StreamConfiguration &cfg : config_)
+		needed.expandTo(cfg.size);
+
 	sensorFormat_.code = code;
-	sensorFormat_.size = data_->sensorSizeFor(cfg.size, code);
+	sensorFormat_.size = data_->sensorSizeFor(needed, code);
 	if (sensorFormat_.size.isNull())
 		return Invalid;
 
-	V4L2DeviceFormat format;
-	format.fourcc = data_->video_->toV4L2PixelFormat(cfg.pixelFormat);
-	format.size = cfg.size;
-	format.planesCount = 1;
+	for (unsigned int i = 0; i < config_.size(); i++) {
+		StreamConfiguration &cfg = config_[i];
+		const CamssPath &path = data_->paths_[i == enc ? kPathEnc : kPathView];
 
-	int ret = data_->video_->tryFormat(&format);
-	if (ret)
-		return Invalid;
+		/* Both paths scale down from the same sensor frame */
+		adjustSize(cfg, sensorFormat_.size);
 
-	cfg.stride = format.planes[0].bpl;
-	cfg.frameSize = format.planes[0].size;
+		/*
+		 * Lines padded as gralloc pads them, so that the HAL can hand
+		 * Android's buffers to the camera as they are.
+		 */
+		const unsigned int stride = utils::alignUp(cfg.size.width, kCamssStrideAlign);
 
-	if (!cfg.bufferCount)
-		cfg.bufferCount = 4;
+		V4L2DeviceFormat format;
+		format.fourcc = path.video->toV4L2PixelFormat(cfg.pixelFormat);
+		format.size = cfg.size;
+		format.planesCount = 1;
+		format.planes[0].bpl = stride;
+		format.planes[0].size = stride * cfg.size.height * 3 / 2;
 
-	cfg.setStream(const_cast<Stream *>(&data_->stream_));
+		int ret = path.video->tryFormat(&format);
+		if (ret)
+			return Invalid;
 
-	LOG(Camss, Debug) << "Output " << cfg.toString()
-			  << " from sensor " << sensorFormat_;
+		if (format.size != cfg.size || format.planes[0].bpl < stride) {
+			LOG(Camss, Error) << path.video->deviceNode() << " gives "
+					  << format << " for " << cfg.size;
+			return Invalid;
+		}
+
+		cfg.stride = format.planes[0].bpl;
+		cfg.frameSize = format.planes[0].size;
+
+		if (!cfg.bufferCount)
+			cfg.bufferCount = 4;
+
+		cfg.setStream(const_cast<Stream *>(&path.stream));
+
+		LOG(Camss, Debug) << "Output " << cfg.toString() << " stride "
+				  << cfg.stride << " on "
+				  << path.subdev->entity()->name()
+				  << " from sensor " << sensorFormat_;
+	}
 
 	return status;
 }
@@ -748,27 +1022,45 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 	if (roles.empty())
 		return config;
 
-	if (roles.size() > 1) {
-		LOG(Camss, Error) << "Only one stream is supported";
+	const unsigned int maxStreams = data->hasView() ? kNumPaths : 1;
+	if (roles.size() > maxStreams) {
+		LOG(Camss, Error) << "Only " << maxStreams << " streams are supported";
 		return nullptr;
 	}
 
 	Size maxSize = data->maxOutputSize();
-	Size size;
+	std::vector<Size> sizes;
 
-	switch (roles[0]) {
-	case StreamRole::StillCapture:
-		size = maxSize;
-		break;
+	for (const StreamRole &role : roles) {
+		switch (role) {
+		case StreamRole::StillCapture:
+			sizes.push_back(maxSize);
+			break;
 
-	case StreamRole::VideoRecording:
-	case StreamRole::Viewfinder:
-		size = Size{ 1920, 1080 }.boundedTo(maxSize);
-		break;
+		case StreamRole::VideoRecording:
+		case StreamRole::Viewfinder:
+			sizes.push_back(Size{ 1920, 1080 }.boundedTo(maxSize));
+			break;
 
-	default:
-		LOG(Camss, Error) << "Stream role " << roles[0] << " not supported";
-		return nullptr;
+		default:
+			LOG(Camss, Error) << "Stream role " << role << " not supported";
+			return nullptr;
+		}
+	}
+
+	/*
+	 * validate() gives the encoder path to the largest stream: keep a
+	 * viewfinder beside another stream smaller than it, so that it lands
+	 * on the viewfinder path.
+	 */
+	if (roles.size() == kNumPaths) {
+		for (unsigned int i = 0; i < kNumPaths; i++) {
+			const unsigned int other = 1 - i;
+			if (roles[i] == StreamRole::Viewfinder &&
+			    roles[other] != StreamRole::Viewfinder &&
+			    area(sizes[i]) >= area(sizes[other]))
+				sizes[i] = Size{ 1280, 720 }.boundedTo(sizes[other]);
+		}
 	}
 
 	std::map<PixelFormat, std::vector<SizeRange>> streamFormats = {
@@ -776,12 +1068,14 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 					     kCamssWidthAlign, kCamssHeightAlign) } },
 	};
 
-	StreamConfiguration cfg{ StreamFormats{ streamFormats } };
-	cfg.pixelFormat = formats::NV12;
-	cfg.size = size;
-	cfg.bufferCount = 4;
+	for (const Size &size : sizes) {
+		StreamConfiguration cfg{ StreamFormats{ streamFormats } };
+		cfg.pixelFormat = formats::NV12;
+		cfg.size = size;
+		cfg.bufferCount = 4;
 
-	config->addConfiguration(cfg);
+		config->addConfiguration(cfg);
+	}
 
 	if (config->validate() == CameraConfiguration::Invalid)
 		return nullptr;
@@ -793,11 +1087,26 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 {
 	CamssCameraData *data = cameraData(camera);
 	CamssCameraConfiguration *config = static_cast<CamssCameraConfiguration *>(c);
-	const StreamConfiguration &cfg = config->at(0);
-	const Size output = cfg.size;
 	int ret;
 
-	ret = data->enableRoute();
+	/* validate() put each stream on a path */
+	const StreamConfiguration *pathConfigs[kNumPaths] = {};
+	for (const StreamConfiguration &cfg : *config) {
+		CamssPath *path = data->pathOf(cfg.stream());
+		if (!path)
+			return -EINVAL;
+		pathConfigs[path - data->paths_] = &cfg;
+	}
+
+	if (!pathConfigs[kPathEnc]) {
+		LOG(Camss, Error) << "No stream on the encoder path";
+		return -EINVAL;
+	}
+
+	for (CamssPath &path : data->paths_)
+		path.enabled = false;
+
+	ret = data->enableRoute(pathConfigs[kPathView] != nullptr);
 	if (ret)
 		return ret;
 
@@ -828,91 +1137,35 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 		}
 	}
 
-	ret = data->pix_->setFormat(kSinkPad, &format);
-	if (ret)
-		return ret;
-
-	if (format.code != bayer || format.size != sensorSize) {
-		LOG(Camss, Error) << "PIX sink does not take " << format;
-		return -EINVAL;
-	}
-
 	/*
-	 * Scale to the smallest size of the sensor's aspect ratio that covers
-	 * the output, then crop the output from its centre. The scaler does
-	 * not upscale and downscales at most 16 times.
+	 * The viewfinder path scales what the PIX line takes in: both sinks
+	 * get the same format, the encoder path first.
 	 */
+	Rectangle crop;
 	Size compose;
-	if (static_cast<uint64_t>(sensorSize.width) * output.height >=
-	    static_cast<uint64_t>(output.width) * sensorSize.height) {
-		compose.height = output.height;
-		compose.width = divRoundUp(static_cast<uint64_t>(sensorSize.width) * output.height,
-						  sensorSize.height);
-	} else {
-		compose.width = output.width;
-		compose.height = divRoundUp(static_cast<uint64_t>(sensorSize.height) * output.width,
-						   sensorSize.width);
-	}
-	compose.expandTo({ divRoundUp(sensorSize.width, kCamssScalerRatioMax),
-			   divRoundUp(sensorSize.height, kCamssScalerRatioMax) });
-	compose = compose.alignedUpTo(2, 2).boundedTo(sensorSize);
-	compose.width &= ~1U;
+	for (unsigned int i = 0; i < kNumPaths; i++) {
+		if (!pathConfigs[i])
+			continue;
 
-	Rectangle composeRect{ 0, 0, compose };
-	ret = data->pix_->setSelection(kSinkPad, V4L2_SEL_TGT_COMPOSE, &composeRect);
-	if (ret)
-		return ret;
+		CamssPath &path = data->paths_[i];
+		Rectangle pathCrop;
+		Size pathCompose;
+		ret = data->configurePath(path, *pathConfigs[i], format,
+					  &pathCrop, &pathCompose);
+		if (ret)
+			return ret;
 
-	if (composeRect.size() != compose) {
-		LOG(Camss, Error) << "PIX scaler gives " << composeRect
-				  << " for " << compose;
-		return -EINVAL;
-	}
+		path.enabled = true;
 
-	if (compose.width < output.width || compose.height < output.height) {
-		LOG(Camss, Error) << "PIX scaler output " << compose
-				  << " does not cover " << output;
-		return -EINVAL;
-	}
+		LOG(Camss, Info) << camera->id() << ": "
+				 << path.subdev->entity()->name()
+				 << " scales to " << pathCompose << ", output "
+				 << pathCrop << ", stride " << pathConfigs[i]->stride;
 
-	Rectangle crop{ static_cast<int>((compose.width - output.width) / 2),
-			static_cast<int>((compose.height - output.height) / 2),
-			output };
-	Rectangle cropRect = crop;
-	ret = data->pix_->setSelection(kSourcePad, V4L2_SEL_TGT_CROP, &cropRect);
-	if (ret)
-		return ret;
-
-	if (cropRect.size() != output) {
-		LOG(Camss, Error) << "PIX crop gives " << cropRect
-				  << " for " << crop;
-		return -EINVAL;
-	}
-
-	V4L2SubdeviceFormat pixFormat;
-	pixFormat.code = kPixOutputCode;
-	pixFormat.size = output;
-	ret = data->pix_->setFormat(kSourcePad, &pixFormat);
-	if (ret)
-		return ret;
-
-	if (pixFormat.code != kPixOutputCode || pixFormat.size != output) {
-		LOG(Camss, Error) << "PIX source gives " << pixFormat;
-		return -EINVAL;
-	}
-
-	V4L2DeviceFormat videoFormat;
-	videoFormat.fourcc = data->video_->toV4L2PixelFormat(cfg.pixelFormat);
-	videoFormat.size = output;
-	videoFormat.planesCount = 1;
-	ret = data->video_->setFormat(&videoFormat);
-	if (ret)
-		return ret;
-
-	if (videoFormat.size != output ||
-	    videoFormat.fourcc != data->video_->toV4L2PixelFormat(cfg.pixelFormat)) {
-		LOG(Camss, Error) << "PIX video node gives " << videoFormat;
-		return -EINVAL;
+		if (i == kPathEnc) {
+			crop = pathCrop;
+			compose = pathCompose;
+		}
 	}
 
 	V4L2DeviceFormat metaFormat;
@@ -945,8 +1198,8 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	ipaConfig.sensorControls = data->sensor_->controls();
 	if (CameraLens *lens = data->sensor_->focusLens())
 		ipaConfig.lensControls = lens->controls();
-	ipaConfig.outputSize = output;
-	/* The output's area in the sensor output frame */
+	ipaConfig.outputSize = pathConfigs[kPathEnc]->size;
+	/* The encoder output's area in the sensor output frame */
 	ipaConfig.inputCrop = crop.scaledBy(sensorSize, compose);
 
 	ControlInfoMap ipaControls;
@@ -958,8 +1211,7 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 
 	data->updateControls(ipaControls);
 
-	LOG(Camss, Info) << camera->id() << ": sensor " << format
-			 << ", scaled to " << compose << ", output " << crop;
+	LOG(Camss, Info) << camera->id() << ": sensor " << format;
 
 	return 0;
 }
@@ -967,9 +1219,13 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 int PipelineHandlerCamss::exportFrameBuffers(Camera *camera, Stream *stream,
 					     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
 {
+	CamssPath *path = cameraData(camera)->pathOf(stream);
+	if (!path)
+		return -EINVAL;
+
 	unsigned int count = stream->configuration().bufferCount;
 
-	return cameraData(camera)->video_->exportBuffers(count, buffers);
+	return path->video->exportBuffers(count, buffers);
 }
 
 int PipelineHandlerCamss::allocateBuffers(Camera *camera)
@@ -1007,11 +1263,16 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 	data->ipa_->mapBuffers(data->ipaBuffers_);
 
 	/* As many V4L2 slots as requests may be in flight */
-	unsigned int count = std::max(data->stream_.configuration().bufferCount,
-				      kCamssBufferCount);
-	ret = data->video_->importBuffers(count);
-	if (ret < 0)
-		return ret;
+	for (CamssPath &path : data->paths_) {
+		if (!path.enabled)
+			continue;
+
+		unsigned int count = std::max(path.stream.configuration().bufferCount,
+					      kCamssBufferCount);
+		ret = path.video->importBuffers(count);
+		if (ret < 0)
+			return ret;
+	}
 
 	return 0;
 }
@@ -1034,8 +1295,11 @@ void PipelineHandlerCamss::freeBuffers(Camera *camera)
 	data->statsMaps_.clear();
 	data->statsBuffers_.clear();
 
-	if (data->video_->releaseBuffers())
-		LOG(Camss, Error) << "Failed to release image buffers";
+	for (CamssPath &path : data->paths_) {
+		if (path.enabled && path.video->releaseBuffers())
+			LOG(Camss, Error) << "Failed to release the image buffers of "
+					  << path.video->deviceNode();
+	}
 	if (data->params_->releaseBuffers())
 		LOG(Camss, Error) << "Failed to release parameters buffers";
 	if (data->stats_->releaseBuffers())
@@ -1062,14 +1326,15 @@ int PipelineHandlerCamss::start(Camera *camera, [[maybe_unused]] const ControlLi
 
 	data->delayedCtrls_->reset();
 
-	ret = data->pix_->setFrameStartEnabled(true);
+	ret = data->paths_[kPathEnc].subdev->setFrameStartEnabled(true);
 	if (ret)
 		LOG(Camss, Warning) << "No frame start events: " << strerror(-ret);
 
 	/*
-	 * Parameters before the image node, statistics before it as well so
-	 * their sequence counts from the first frame. The image node itself
-	 * starts with the first request's parameters, in paramsComputed().
+	 * Parameters before the image nodes, statistics before them as well
+	 * so their sequence counts from the first frame. The image nodes
+	 * themselves start with the first request's parameters, in
+	 * paramsComputed().
 	 */
 	ret = data->params_->streamOn();
 	if (ret) {
@@ -1100,9 +1365,16 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
 
 	data->running_ = false;
 
-	/* Image first, statistics after it, then parameters */
-	data->video_->streamOff();
-	data->pix_->setFrameStartEnabled(false);
+	/*
+	 * Images first, the viewfinder before the encoder node that runs the
+	 * PIX line, statistics after them, then parameters.
+	 */
+	for (unsigned int i = kNumPaths; i-- > 0;) {
+		CamssPath &path = data->paths_[i];
+		if (path.enabled)
+			path.video->streamOff();
+	}
+	data->paths_[kPathEnc].subdev->setFrameStartEnabled(false);
 	data->videoStreaming_ = false;
 	data->stats_->streamOff();
 	data->params_->streamOff();
@@ -1118,9 +1390,12 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
 {
 	CamssCameraData *data = cameraData(camera);
 
-	if (!request->findBuffer(&data->stream_)) {
-		LOG(Camss, Error) << "Request has no buffer for the stream";
-		return -EINVAL;
+	for (const auto &[stream, buffer] : request->buffers()) {
+		CamssPath *path = data->pathOf(stream);
+		if (!path || !path->enabled) {
+			LOG(Camss, Error) << "Request has a buffer for an unconfigured stream";
+			return -EINVAL;
+		}
 	}
 
 	CamssFrameInfo *info = data->prepareFrameInfo(request);
@@ -1196,10 +1471,15 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 		}
 
 		LOG(Camss, Info) << sensor->name() << " on msm_csiphy" << index
-				 << ", msm_csid" << i << ", msm_vfe" << i;
+				 << ", msm_csid" << i << ", msm_vfe" << i
+				 << (data->hasView() ? " with the viewfinder path" : "");
 
 		const std::string id = data->sensor_->id();
-		std::set<Stream *> streams{ &data->stream_ };
+		std::set<Stream *> streams;
+		for (CamssPath &path : data->paths_) {
+			if (path.video)
+				streams.insert(&path.stream);
+		}
 		std::shared_ptr<Camera> camera = Camera::create(std::move(data), id, streams);
 		registerCamera(std::move(camera));
 		registered++;
