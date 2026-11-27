@@ -197,6 +197,8 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
 	context_.configuration = {};
 	context_.activeState = {};
 	context_.frameContexts.clear();
+	context_.lensMin = configInfo.lensMin;
+	context_.lensMax = configInfo.lensMax;
 
 	for (const auto &algo : algorithms()) {
 		int ret = algo->configure(context_, configInfo);
@@ -257,6 +259,11 @@ void IPASoftIsp::processStats(const uint32_t frame,
 	agc::prepareControls(ctrls, context_.camHelper.get(),
 			     frameContext.agc.exposure, frameContext.agc.gain);
 	setSensorControls.emit(ctrls);
+
+	if (context_.activeState.lens.changed) {
+		context_.activeState.lens.changed = false;
+		setLensPosition.emit(context_.activeState.lens.position);
+	}
 }
 
 std::string IPASoftIsp::logPrefix() const

@@ -10,6 +10,8 @@ import "include/libcamera/ipa/core.mojom";
 
 struct IPAConfigInfo {
 	libcamera.ControlInfoMap sensorControls;
+	int32 lensMin;
+	int32 lensMax;
 };
 
 interface IPASoftIspInterface {
@@ -35,6 +37,7 @@ interface IPASoftIspInterface {
 
 interface IPASoftIspEventInterface {
 	setSensorControls(libcamera.ControlList sensorControls);
+	setLensPosition(int32 position);
 	paramsComputed(uint32 frame);
 	metadataReady(uint32 frame, libcamera.ControlList metadata);
 };

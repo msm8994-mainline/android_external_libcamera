@@ -23,6 +23,8 @@
 
 #include <linux/media-bus-format.h>
 
+#include <linux/v4l2-controls.h>
+
 #include <libcamera/base/log.h>
 
 #include <libcamera/camera.h>
@@ -36,6 +38,7 @@
 #include "libcamera/internal/camera.h"
 #include "libcamera/internal/camera_manager.h"
 #include "libcamera/internal/camera_sensor.h"
+#include "libcamera/internal/camera_lens.h"
 #include "libcamera/internal/camera_sensor_properties.h"
 #include "libcamera/internal/converter.h"
 #include "libcamera/internal/delayed_controls.h"
@@ -385,6 +388,7 @@ private:
 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
 	void metadataReady(uint32_t frame, const ControlList &metadata);
 	void setSensorControls(const ControlList &sensorControls);
+	void setLensPosition(int32_t position);
 };
 
 class SimpleCameraConfiguration : public CameraConfiguration
@@ -639,6 +643,7 @@ int SimpleCameraData::init()
 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
+			swIsp_->setLensPosition.connect(this, &SimpleCameraData::setLensPosition);
 		}
 	}
 
@@ -1079,6 +1084,14 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
 		ControlList ctrls(sensorControls);
 		sensor_->setControls(&ctrls);
 	}
+}
+
+void SimpleCameraData::setLensPosition(int32_t position)
+{
+	CameraLens *lens = sensor_->focusLens();
+
+	if (lens)
+		lens->setFocusPosition(position);
 }
 
 /* Retrieve all source pads connected to a sink pad through active routes. */
@@ -1670,6 +1683,15 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	} else {
 		ipa::softisp::IPAConfigInfo configInfo;
 		configInfo.sensorControls = data->sensor_->controls();
+		configInfo.lensMin = 0;
+		configInfo.lensMax = 0;
+		if (CameraLens *lens = data->sensor_->focusLens()) {
+			auto it = lens->controls().find(V4L2_CID_FOCUS_ABSOLUTE);
+			if (it != lens->controls().end()) {
+				configInfo.lensMin = it->second.min().get<int32_t>();
+				configInfo.lensMax = it->second.max().get<int32_t>();
+			}
+		}
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
 	}
 }

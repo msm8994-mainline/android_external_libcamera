@@ -58,6 +58,12 @@ struct IPAActiveState {
 	} knobs;
 
 	ipa::lsc::ActiveState lsc;
+
+	struct {
+		int32_t position;
+		bool changed;
+		bool valid;
+	} lens;
 };
 
 struct IPAFrameContext : public FrameContext {
@@ -92,6 +98,8 @@ struct IPAContext {
 	bool ccmEnabled = false;
 	bool lscEnabled = false;
 	ipa::lsc::ActiveState lsc;
+	int32_t lensMin = 0;
+	int32_t lensMax = 0;
 };
 
 } /* namespace ipa::softisp */

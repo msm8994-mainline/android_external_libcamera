@@ -88,10 +88,12 @@ public:
 	Signal<uint32_t, uint32_t> ispStatsReady;
 	Signal<uint32_t, const ControlList &> metadataReady;
 	Signal<const ControlList &> setSensorControls;
+	Signal<int32_t> setLensPosition;
 
 private:
 	void saveIspParams(uint32_t frame);
 	void setSensorCtrls(const ControlList &sensorControls);
+	void setLensPos(int32_t position) { setLensPosition.emit(position); }
 	void statsReady(uint32_t frame, uint32_t bufferId);
 	void inputReady(FrameBuffer *input);
 	void outputReady(FrameBuffer *output);

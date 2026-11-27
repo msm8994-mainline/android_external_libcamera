@@ -177,6 +177,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
 					    metadataReady.emit(frame, metadata);
 				    });
 	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
+	ipa_->setLensPosition.connect(this, &SoftwareIsp::setLensPos);
 
 	debayer_->moveToThread(&ispWorkerThread_);
 }
