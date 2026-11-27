@@ -616,6 +616,27 @@ int CameraCapabilities::initializeStreamConfigurations()
 				}
 			}
 			
+			/*
+			 * Then a format the JPEG encoder takes as it is, produced
+			 * by the camera itself (a hardware ISP outputs NV12).
+			 */
+			for (const PixelFormat &pixelFormat : { formats::NV12, formats::NV21 }) {
+				if (formatMapped)
+					break;
+
+				cfg.pixelFormat = pixelFormat;
+				CameraConfiguration::Status status = cameraConfig->validate();
+				if (status != CameraConfiguration::Invalid &&
+				    cfg.pixelFormat == pixelFormat) {
+					mappedFormat = pixelFormat;
+					formatsMap_[androidFormat] = pixelFormat;
+					formatMapped = true;
+					LOG(HAL, Debug) << "Mapped Android format "
+							<< camera3Format.name << " to "
+							<< pixelFormat << " (JPEG encoder input)";
+				}
+			}
+
 			/* If no direct MJPEG support, try conversion for JPEG-compatible formats */
 			if (!formatMapped) {
 				for (const auto &[inputFormat, outputFormats] : yuvConversions) {

@@ -22,6 +22,7 @@
 #include <libcamera/pixel_format.h>
 
 #include "libcamera/internal/formats.h"
+#include "libcamera/internal/dma_buf_allocator.h"
 #include "libcamera/internal/mapped_framebuffer.h"
 
 #include "../camera_buffer.h"
@@ -187,6 +188,11 @@ int EncoderLibJpeg::encode(Camera3RequestDescriptor::StreamBuffer *buffer,
 			   std::span<const uint8_t> exifData,
 			   unsigned int quality)
 {
+	/* The camera wrote the frame: see it, not stale cache lines */
+	std::vector<DmaSyncer> syncers;
+	for (const FrameBuffer::Plane &plane : buffer->srcBuffer->planes())
+		syncers.emplace_back(plane.fd, DmaSyncer::SyncType::Read);
+
 	MappedFrameBuffer frame(buffer->srcBuffer,
 				MappedFrameBuffer::MapFlag::Read);
 	if (!frame.isValid()) {

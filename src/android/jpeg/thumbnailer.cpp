@@ -7,6 +7,7 @@
 
 #include "thumbnailer.h"
 
+#include <vector>
 #include <libyuv/convert_from_argb.h>
 #include <libyuv/scale_argb.h>
 
@@ -14,6 +15,7 @@
 
 #include <libcamera/formats.h>
 
+#include "libcamera/internal/dma_buf_allocator.h"
 #include "libcamera/internal/mapped_framebuffer.h"
 
 using namespace libcamera;
@@ -74,6 +76,10 @@ void Thumbnailer::createThumbnail(const FrameBuffer &source,
 				  const Size &targetSize,
 				  std::vector<unsigned char> *destination)
 {
+	std::vector<DmaSyncer> syncers;
+	for (const FrameBuffer::Plane &plane : source.planes())
+		syncers.emplace_back(plane.fd, DmaSyncer::SyncType::Read);
+
 	MappedFrameBuffer frame(&source, MappedFrameBuffer::MapFlag::Read);
 	if (!frame.isValid()) {
 		LOG(Thumbnailer, Error)
