@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/*
+ * Qualcomm CAMSS VFE 4.6 hardware ISP: pipeline handler <-> IPA interface.
+ *
+ * Per request (frame = request sequence) the pipeline handler asks the IPA
+ * to fill a parameters buffer (struct camss_vfe46_params, register and DMI
+ * records), and hands it the statistics buffer (struct camss_vfe46_stats)
+ * of the frame once it has been captured, together with the sensor
+ * controls the frame was exposed with.
+ */
+
+module ipa.camss;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap sensorControls;
+	libcamera.ControlInfoMap lensControls;
+	/* Size of the processed output stream and the sensor area it covers */
+	libcamera.Size outputSize;
+	libcamera.Rectangle inputCrop;
+};
+
+interface IPACamssInterface {
+	init(libcamera.IPASettings settings,
+	     libcamera.IPACameraSensorInfo sensorInfo,
+	     libcamera.ControlInfoMap sensorControls,
+	     libcamera.ControlInfoMap lensControls)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+	start() => (int32 ret);
+	stop();
+
+	configure(IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+
+	mapBuffers(array<libcamera.IPABuffer> buffers);
+	unmapBuffers(array<uint32> ids);
+
+	[async] queueRequest(uint32 frame, libcamera.ControlList reqControls);
+	[async] computeParams(uint32 frame, uint32 bufferId);
+	[async] processStats(uint32 frame, uint32 bufferId,
+			     libcamera.ControlList sensorControls);
+};
+
+interface IPACamssEventInterface {
+	paramsComputed(uint32 frame, uint32 bytesused);
+	metadataReady(uint32 frame, libcamera.ControlList metadata);
+	setSensorControls(uint32 frame, libcamera.ControlList sensorControls,
+			  libcamera.ControlList lensControls);
+};
