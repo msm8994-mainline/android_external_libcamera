@@ -7,6 +7,8 @@
 
 #include "camera_metadata.h"
 
+#include <algorithm>
+
 #include <libcamera/base/log.h>
 
 using namespace libcamera;
@@ -90,12 +92,16 @@ bool CameraMetadata::resize(size_t count, size_t size)
 	size_t currentEntryCount = get_camera_metadata_entry_count(metadata_);
 	size_t currentEntryCapacity = get_camera_metadata_entry_capacity(metadata_);
 	size_t newEntryCapacity = currentEntryCapacity < currentEntryCount + count ?
-				  currentEntryCapacity * 2 : currentEntryCapacity;
+				  std::max(currentEntryCapacity * 2,
+					   currentEntryCount + count) :
+				  currentEntryCapacity;
 
 	size_t currentDataCount = get_camera_metadata_data_count(metadata_);
 	size_t currentDataCapacity = get_camera_metadata_data_capacity(metadata_);
 	size_t newDataCapacity = currentDataCapacity < currentDataCount + size ?
-				 currentDataCapacity * 2 : currentDataCapacity;
+				 std::max(currentDataCapacity * 2,
+					  currentDataCount + size) :
+				 currentDataCapacity;
 
 	if (newEntryCapacity > currentEntryCapacity ||
 	    newDataCapacity > currentDataCapacity) {
