@@ -413,9 +413,14 @@ int AgcAlgorithm::configure(agc::Session &session, agc::ActiveState &state,
 	 * When the AGC computes the new exposure values for a frame, it needs
 	 * to know the limits for exposure time and analogue gain. As it depends
 	 * on the sensor, update it with the controls.
-	 *
-	 * \todo take VBLANK into account for maximum exposure time
 	 */
+	/*
+	 * The sensor bounds the exposure to the frame length of the current
+	 * blanking: a longer frame allows a longer exposure, by as many lines
+	 * as the blanking can grow.
+	 */
+	maxExposure += v4l2VBlank.max().get<int32_t>() - v4l2VBlank.def().get<int32_t>();
+
 	session.minExposureTime = minExposure * session.lineDuration;
 	session.maxExposureTime = maxExposure * session.lineDuration;
 	session.minAnalogueGain = minGain;
