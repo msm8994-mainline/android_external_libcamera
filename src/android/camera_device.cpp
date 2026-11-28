@@ -8,6 +8,7 @@
 #include "camera_device.h"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <fstream>
 #include <set>
@@ -1889,6 +1890,15 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	if (exposureTime)
 		resultMetadata->addEntry(ANDROID_SENSOR_EXPOSURE_TIME,
 					 *exposureTime * 1000ULL);
+
+	/* ISO 100 at unity gain, as the sensitivity range advertises */
+	const auto &analogueGain = metadata.get(controls::AnalogueGain);
+	if (analogueGain) {
+		const auto &digitalGain = metadata.get(controls::DigitalGain);
+		float gain = *analogueGain * (digitalGain ? *digitalGain : 1.0f);
+		int32_t sensitivity = std::lround(gain * 100.0f);
+		resultMetadata->addEntry(ANDROID_SENSOR_SENSITIVITY, sensitivity);
+	}
 
 	const auto &frameDuration = metadata.get(controls::FrameDuration);
 	if (frameDuration)
