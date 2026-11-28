@@ -980,6 +980,19 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 	/* Translate the Android request settings to libcamera controls. */
 	ControlList &controls = descriptor->request_->controls();
 	camera_metadata_ro_entry_t entry;
+	/*
+	 * The frame rate range bounds the frame duration, and so the exposure
+	 * time: a fixed range (video) keeps the frame rate, a wide one
+	 * (preview, stills) lets the exposure grow in low light.
+	 */
+	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+	    entry.count == 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0) {
+		int64_t minDuration = 1000000 / entry.data.i32[1];
+		int64_t maxDuration = 1000000 / entry.data.i32[0];
+		controls.set(controls::FrameDurationLimits,
+			     { minDuration, maxDuration });
+	}
+
 	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
 		/* Only set the control if the camera supports it */
 		auto iter = camera_->controls().find(controls::ScalerCrop.id());
