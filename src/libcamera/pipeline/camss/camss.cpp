@@ -16,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <string>
@@ -67,8 +68,6 @@ namespace {
 /* Params and stats buffers per camera, and the most requests in flight */
 constexpr unsigned int kCamssBufferCount = 8;
 
-constexpr unsigned int kCamssNumVfe = 2;
-
 constexpr Size kCamssMinSize = { 160, 120 };
 
 /* The PIX write master writes lines in multiples of 16 pixels */
@@ -97,6 +96,16 @@ constexpr unsigned int divRoundUp(uint64_t num, uint64_t den)
 uint64_t area(const Size &size)
 {
 	return static_cast<uint64_t>(size.width) * size.height;
+}
+
+/*
+ * The VFE whose PIX line processes the sensor on a csiphy: the rear sensor
+ * (csiphy0) on VFE0, the others on VFE1, so that each camera has an ISP of
+ * its own.
+ */
+unsigned int vfeForCsiphy(unsigned int csiphy)
+{
+	return csiphy == 0 ? 0 : 1;
 }
 
 } /* namespace */
@@ -130,9 +139,9 @@ struct CamssFrameInfo {
 class CamssCameraData : public Camera::Private
 {
 public:
-	CamssCameraData(PipelineHandler *pipe, unsigned int index)
-		: Camera::Private(pipe), index_(index), running_(false),
-		  videoStreaming_(false)
+	CamssCameraData(PipelineHandler *pipe, unsigned int csid, unsigned int vfe)
+		: Camera::Private(pipe), csidIndex_(csid), vfeIndex_(vfe),
+		  running_(false), videoStreaming_(false)
 	{
 	}
 
@@ -167,7 +176,9 @@ public:
 	void setSensorControls(unsigned int frame, const ControlList &sensorControls,
 			       const ControlList &lensControls);
 
-	unsigned int index_;
+	/* The csid and ispif, and the VFE, the sensor goes through */
+	unsigned int csidIndex_;
+	unsigned int vfeIndex_;
 
 	std::unique_ptr<CameraSensor> sensor_;
 	std::unique_ptr<V4L2Subdevice> csiphy_;
@@ -235,6 +246,10 @@ public:
 
 	bool match(DeviceEnumerator *enumerator) override;
 
+protected:
+	bool acquireDevice(Camera *camera) override;
+	void releaseDevice(Camera *camera) override;
+
 private:
 	CamssCameraData *cameraData(Camera *camera)
 	{
@@ -245,6 +260,9 @@ private:
 	void freeBuffers(Camera *camera);
 
 	std::shared_ptr<MediaDevice> media_;
+
+	/* The camera using each VFE, as cameras may share one */
+	std::map<unsigned int, Camera *> vfeUsers_;
 };
 
 /* -----------------------------------------------------------------------------
@@ -254,8 +272,8 @@ private:
 int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 			  MediaEntity *csiphy)
 {
-	const std::string i = std::to_string(index_);
-	const std::string vfe = "msm_vfe" + i;
+	const std::string i = std::to_string(csidIndex_);
+	const std::string vfe = "msm_vfe" + std::to_string(vfeIndex_);
 
 	sensor_ = CameraSensorFactoryBase::create(sensor);
 	if (!sensor_)
@@ -480,11 +498,20 @@ CamssPath *CamssCameraData::pathOf(const Stream *stream)
 int CamssCameraData::enableRoute(bool view)
 {
 	MediaLink *viewLink = paths_[kPathView].link;
-	if (!view && viewLink && (viewLink->flags() & MEDIA_LNK_FL_ENABLED)) {
-		int ret = viewLink->setEnabled(false);
-		if (ret) {
-			LOG(Camss, Error) << "Failed to disable the viewfinder path";
-			return ret;
+	if (!view && viewLink) {
+		/* Whichever ispif, this camera's or another camera's */
+		for (MediaLink *link : viewLink->sink()->links()) {
+			if (!(link->flags() & MEDIA_LNK_FL_ENABLED) ||
+			    (link->flags() & MEDIA_LNK_FL_IMMUTABLE))
+				continue;
+
+			int ret = link->setEnabled(false);
+			if (ret) {
+				LOG(Camss, Error) << "Failed to disable "
+						  << link->source()->entity()->name()
+						  << " -> " << link->sink()->entity()->name();
+				return ret;
+			}
 		}
 	}
 
@@ -1448,18 +1475,52 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 	std::sort(sensors.begin(), sensors.end(),
 		  [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
 
-	/* Each sensor takes the csid, ispif and VFE of its rank */
+	auto linked = [&](const std::string &source, const std::string &sink) {
+		return media_->getEntityByName(source) && media_->getEntityByName(sink) &&
+		       media_->link(source, kSourcePad, sink, kSinkPad);
+	};
+
+	/*
+	 * Each sensor takes the csid and ispif of its csiphy's index when the
+	 * graph links them, else those of its rank.
+	 */
+	std::set<unsigned int> usedCsids;
 	unsigned int registered = 0;
 	for (unsigned int i = 0; i < sensors.size(); i++) {
 		auto [index, sensor, csiphy] = sensors[i];
 
-		if (i >= kCamssNumVfe ||
-		    !media_->getEntityByName("msm_vfe" + std::to_string(i) + "_isp_params")) {
-			LOG(Camss, Warning) << "No VFE ISP left for " << sensor->name();
+		unsigned int vfe = vfeForCsiphy(index);
+		/* A kernel without a VFE1 ISP runs every sensor on VFE0 */
+		if (vfe && !media_->getEntityByName("msm_vfe" + std::to_string(vfe) + "_isp_params"))
+			vfe = 0;
+		const std::string vfeName = "msm_vfe" + std::to_string(vfe);
+		if (!media_->getEntityByName(vfeName + "_isp_params")) {
+			LOG(Camss, Warning) << "No " << vfeName << " ISP for " << sensor->name();
 			continue;
 		}
 
-		auto data = std::make_unique<CamssCameraData>(this, i);
+		std::optional<unsigned int> csid;
+		for (unsigned int candidate : { index, i }) {
+			const std::string csidName = "msm_csid" + std::to_string(candidate);
+			const std::string ispifName = "msm_ispif" + std::to_string(candidate);
+			if (!usedCsids.count(candidate) &&
+			    linked(csiphy->name(), csidName) &&
+			    linked(csidName, ispifName) &&
+			    linked(ispifName, vfeName + "_pix")) {
+				csid = candidate;
+				break;
+			}
+		}
+
+		if (!csid) {
+			LOG(Camss, Warning) << "No csid and ispif route from "
+					    << csiphy->name() << " to " << vfeName;
+			continue;
+		}
+
+		usedCsids.insert(*csid);
+
+		auto data = std::make_unique<CamssCameraData>(this, *csid, vfe);
 		if (data->init(media_.get(), sensor, csiphy)) {
 			LOG(Camss, Error) << "Failed to set up " << sensor->name();
 			continue;
@@ -1471,7 +1532,8 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 		}
 
 		LOG(Camss, Info) << sensor->name() << " on msm_csiphy" << index
-				 << ", msm_csid" << i << ", msm_vfe" << i
+				 << ", msm_csid" << *csid << ", msm_ispif" << *csid
+				 << ", " << vfeName
 				 << (data->hasView() ? " with the viewfinder path" : "");
 
 		const std::string id = data->sensor_->id();
@@ -1486,6 +1548,32 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
 	}
 
 	return registered > 0;
+}
+
+/*
+ * Cameras sharing a VFE can't run together: only one of them may be
+ * acquired at a time.
+ */
+bool PipelineHandlerCamss::acquireDevice(Camera *camera)
+{
+	const unsigned int vfe = cameraData(camera)->vfeIndex_;
+	auto it = vfeUsers_.find(vfe);
+	if (it != vfeUsers_.end() && it->second != camera) {
+		LOG(Camss, Info) << "msm_vfe" << vfe << " is in use by "
+				 << it->second->id();
+		return false;
+	}
+
+	vfeUsers_[vfe] = camera;
+
+	return true;
+}
+
+void PipelineHandlerCamss::releaseDevice(Camera *camera)
+{
+	auto it = vfeUsers_.find(cameraData(camera)->vfeIndex_);
+	if (it != vfeUsers_.end() && it->second == camera)
+		vfeUsers_.erase(it);
 }
 
 REGISTER_PIPELINE_HANDLER(PipelineHandlerCamss, "camss")
