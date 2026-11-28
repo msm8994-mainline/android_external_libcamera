@@ -366,7 +366,11 @@ int CameraHalManager::getCameraInfo(unsigned int id, struct camera_info *info)
 	info->facing = camera->facing();
 	info->orientation = camera->orientation();
 	info->device_version = CAMERA_DEVICE_API_VERSION_3_3;
-	info->resource_cost = 0;
+	/*
+	 * Internal cameras may share the ISP, so let the camera service
+	 * run only one of them at a time; an external camera costs nothing.
+	 */
+	info->resource_cost = id < firstExternalCameraId_ ? 100 : 0;
 	info->static_camera_characteristics = camera->getStaticMetadata();
 	info->conflicting_devices = nullptr;
 	info->conflicting_devices_length = 0;
