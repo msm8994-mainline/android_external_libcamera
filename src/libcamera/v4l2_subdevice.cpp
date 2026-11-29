@@ -1204,6 +1204,92 @@ int V4L2Subdevice::getSelection(const Stream &stream, unsigned int target,
 }
 
 /**
+ * \brief Enumerate the frame intervals of a format on a stream
+ * \param[in] stream The stream
+ * \param[in] code The media bus code
+ * \param[in] size The frame size
+ *
+ * \return The frame intervals, in seconds, in the order the subdevice lists
+ * them, or an empty list if it lists none
+ */
+std::vector<struct v4l2_fract>
+V4L2Subdevice::frameIntervals(const Stream &stream, uint32_t code, const Size &size)
+{
+	std::vector<struct v4l2_fract> intervals;
+
+	for (unsigned int index = 0;; index++) {
+		struct v4l2_subdev_frame_interval_enum fie = {};
+		fie.index = index;
+		fie.pad = stream.pad;
+		fie.stream = stream.stream;
+		fie.code = code;
+		fie.width = size.width;
+		fie.height = size.height;
+		fie.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+
+		if (ioctl(VIDIOC_SUBDEV_ENUM_FRAME_INTERVAL, &fie) < 0)
+			break;
+
+		intervals.push_back(fie.interval);
+	}
+
+	return intervals;
+}
+
+/**
+ * \brief Retrieve the frame interval of a stream
+ * \param[in] stream The stream
+ * \param[out] interval The frame interval, in seconds
+ *
+ * \return 0 on success or a negative error code otherwise
+ */
+int V4L2Subdevice::getFrameInterval(const Stream &stream, struct v4l2_fract *interval)
+{
+	struct v4l2_subdev_frame_interval fi = {};
+	fi.pad = stream.pad;
+	fi.stream = stream.stream;
+	fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+
+	int ret = ioctl(VIDIOC_SUBDEV_G_FRAME_INTERVAL, &fi);
+	if (ret < 0)
+		return ret;
+
+	*interval = fi.interval;
+
+	return 0;
+}
+
+/**
+ * \brief Set the frame interval of a stream
+ * \param[in] stream The stream
+ * \param[inout] interval The frame interval, in seconds
+ *
+ * The subdevice may adjust the interval, which is returned in \a interval.
+ *
+ * \return 0 on success or a negative error code otherwise
+ */
+int V4L2Subdevice::setFrameInterval(const Stream &stream, struct v4l2_fract *interval)
+{
+	struct v4l2_subdev_frame_interval fi = {};
+	fi.pad = stream.pad;
+	fi.stream = stream.stream;
+	fi.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	fi.interval = *interval;
+
+	int ret = ioctl(VIDIOC_SUBDEV_S_FRAME_INTERVAL, &fi);
+	if (ret < 0) {
+		LOG(V4L2, Error)
+			<< "Unable to set the frame interval on pad " << stream
+			<< ": " << strerror(-ret);
+		return ret;
+	}
+
+	*interval = fi.interval;
+
+	return 0;
+}
+
+/**
  * \fn V4L2Subdevice::getSelection(unsigned int pad, unsigned int target,
  * Rectangle *rect)
  * \brief Get selection rectangle \a rect for \a target

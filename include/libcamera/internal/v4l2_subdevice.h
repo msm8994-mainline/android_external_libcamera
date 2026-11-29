@@ -156,6 +156,11 @@ public:
 		return setFormat({ pad, 0 }, format, whence);
 	}
 
+	std::vector<struct v4l2_fract> frameIntervals(const Stream &stream,
+						      uint32_t code, const Size &size);
+	int getFrameInterval(const Stream &stream, struct v4l2_fract *interval);
+	int setFrameInterval(const Stream &stream, struct v4l2_fract *interval);
+
 	int getRouting(Routing *routing, Whence whence = ActiveFormat);
 	int setRouting(Routing *routing, Whence whence = ActiveFormat);
 
