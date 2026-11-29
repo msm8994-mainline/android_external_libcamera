@@ -60,6 +60,7 @@ const std::vector<Size> camera3Resolutions = {
 	{ 2592, 1944 },
 	{ 3264, 2448 },
 	{ 3840, 2160 },
+	{ 4096, 2160 },
 	{ 4160, 3120 },
 };
 
@@ -387,6 +388,9 @@ CameraCapabilities::computeCapabilities()
 	if (rawStreamAvailable_)
 		capabilities.insert(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW);
 
+	if (highSpeedVideoAvailable_)
+		capabilities.insert(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO);
+
 	return capabilities;
 }
 
@@ -521,6 +525,14 @@ int CameraCapabilities::initializeStreamConfigurations()
 		return -EINVAL;
 	}
 	StreamConfiguration &cfg = cameraConfig->at(0);
+
+	/*
+	 * Ask for the fastest sensor mode of each size: the frame duration
+	 * limits the camera then reports are the shortest that size can run
+	 * at, which configureStreams() gets back by passing the frame rate
+	 * the session wants.
+	 */
+	cameraConfig->minFrameDuration = 1;
 
 	/*
 	 * \todo JPEG - Adjust the maximum available resolution by taking the
@@ -804,39 +816,6 @@ int CameraCapabilities::initializeStreamConfigurations()
 			}
 
 			/*
-			 * Cap min frame duration to 30 FPS with 1% tolerance.
-			 *
-			 * 30 frames per second has been validated as the most
-			 * opportune frame rate for quality tuning, and power
-			 * vs performances budget on Intel IPU3-based
-			 * Chromebooks.
-			 *
-			 * \todo This is a platform-specific decision that needs
-			 * to be abstracted and delegated to the configuration
-			 * file.
-			 *
-			 * \todo libcamera only allows to control frame duration
-			 * through the per-request controls::FrameDuration
-			 * control. If we cap the durations here, we should be
-			 * capable of configuring the camera to operate at such
-			 * duration without requiring to have the FrameDuration
-			 * control to be specified for each Request. Defer this
-			 * to the in-development configuration API rework.
-			 */
-			int64_t minFrameDurationCap = 1e9 / 30.0;
-			if (minFrameDuration < minFrameDurationCap) {
-				float tolerance =
-					(minFrameDurationCap - minFrameDuration) * 100.0 / minFrameDurationCap;
-
-				/*
-				 * If the tolerance is less than 1%, do not cap
-				 * the frame duration.
-				 */
-				if (tolerance > 1.0)
-					minFrameDuration = minFrameDurationCap;
-			}
-
-			/*
 			 * Calculate FPS as CTS does and adjust the minimum
 			 * frame duration accordingly: see
 			 * Camera2SurfaceViewTestCase.java:getSuitableFpsRangeForDuration()
@@ -866,9 +845,11 @@ int CameraCapabilities::initializeStreamConfigurations()
 			 * the YUV/RGB streams.
 			 */
 			if (androidFormat == HAL_PIXEL_FORMAT_YCbCr_420_888) {
+				/* The JPEG encoder runs in software: 30 fps at most */
 				streamConfigurations_.push_back({
 					res, HAL_PIXEL_FORMAT_BLOB,
-					minFrameDuration, maxFrameDuration,
+					std::max<int64_t>(minFrameDuration, 1e9 / 30),
+					maxFrameDuration,
 				});
 				maxJpegSize = std::max(maxJpegSize, res);
 			}
@@ -1570,11 +1551,93 @@ int CameraCapabilities::initializeStaticMetadata()
 	 * smaller than 10^9 / minFps.
 	 */
 	int32_t minFps = std::ceil(1e9 / maxFrameDuration_);
-	int32_t availableAeFpsTarget[] = {
-		minFps, maxYUVFps, maxYUVFps, maxYUVFps,
+
+	/*
+	 * The frame rate of each video size, from the fastest sensor mode
+	 * that produces it.
+	 */
+	std::map<Size, unsigned int> videoFps;
+	for (const auto &entry : streamConfigurations_) {
+		if (entry.androidFormat != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
+			continue;
+
+		unsigned int fps = static_cast<unsigned int>(
+			floor(1e9 / entry.minFrameDurationNsec + 0.05f));
+		videoFps[entry.resolution] = std::max(videoFps[entry.resolution], fps);
+	}
+
+	/*
+	 * Beside {min, max} and {max, max}, the fixed rates video recording
+	 * uses where a size reaches them (24 fps for DCI 4K, 60 fps for
+	 * 1080p) and a 15-30 fps preview range. Faster fixed rates are for
+	 * normal sessions at the sizes that reach them; the high speed rates
+	 * are listed with the high speed video configurations instead.
+	 *
+	 * The request templates take the first two ranges: {min, max} for
+	 * preview and stills, {max, max} for video recording.
+	 */
+	std::vector<std::pair<int32_t, int32_t>> fpsRanges = {
+		{ minFps, maxYUVFps }, { maxYUVFps, maxYUVFps },
 	};
+	auto addRange = [&](int32_t min, int32_t max) {
+		if (std::find(fpsRanges.begin(), fpsRanges.end(),
+			      std::make_pair(min, max)) == fpsRanges.end())
+			fpsRanges.emplace_back(min, max);
+	};
+	if (minFps < 15 && maxYUVFps >= 30)
+		addRange(15, 30);
+	for (int32_t fps : { 24, 30, 60 }) {
+		bool reached = std::any_of(videoFps.begin(), videoFps.end(),
+					   [&](const auto &v) {
+						   return v.first.height >= 720 &&
+							  static_cast<int32_t>(v.second) >= fps;
+					   });
+		if (reached && fps >= minFps)
+			addRange(fps, fps);
+	}
+
+	std::vector<int32_t> availableAeFpsTarget;
+	for (const auto &[min, max] : fpsRanges) {
+		availableAeFpsTarget.push_back(min);
+		availableAeFpsTarget.push_back(max);
+	}
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
 				  availableAeFpsTarget);
+
+	/*
+	 * Constrained high speed video: 120 fps sizes, in batches of 4
+	 * requests, a fixed 120 fps range for recording and a 30-120 fps one
+	 * for the preview before it.
+	 */
+	std::vector<int32_t> highSpeedConfigs;
+	for (const auto &[size, fps] : videoFps) {
+		if (fps < 120 || size.width < 1280 || size.height < 720)
+			continue;
+
+		for (int32_t min : { 30, 120 }) {
+			highSpeedConfigs.insert(highSpeedConfigs.end(), {
+				static_cast<int32_t>(size.width),
+				static_cast<int32_t>(size.height),
+				min, 120, 120 / 30,
+			});
+		}
+	}
+	highSpeedVideoAvailable_ = !highSpeedConfigs.empty();
+	if (highSpeedVideoAvailable_) {
+		staticMetadata_->addEntry(ANDROID_CONTROL_AVAILABLE_HIGH_SPEED_VIDEO_CONFIGURATIONS,
+					  highSpeedConfigs);
+		availableCharacteristicsKeys_.insert(
+			ANDROID_CONTROL_AVAILABLE_HIGH_SPEED_VIDEO_CONFIGURATIONS);
+	}
+
+	/*
+	 * The frame rate range of a session picks the sensor mode, so the
+	 * camera service passes it when it configures the streams, and
+	 * reconfigures them when it changes.
+	 */
+	const int32_t sessionKeys[] = { ANDROID_CONTROL_AE_TARGET_FPS_RANGE };
+	staticMetadata_->addEntry(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, sessionKeys);
+	availableCharacteristicsKeys_.insert(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS);
 
 	std::vector<int64_t> availableStallDurations;
 	for (const auto &entry : streamConfigurations_) {

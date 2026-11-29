@@ -611,6 +611,27 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		config->orientation = *native;
 
 	/*
+	 * The highest frame rate of the session picks the sensor mode: the
+	 * frame rate range it is configured with, else 120 fps for a
+	 * constrained high speed session. Without either the camera runs
+	 * its usual modes, up to 30 fps.
+	 */
+	int32_t sessionMaxFps = 0;
+	camera_metadata_ro_entry_t fpsEntry;
+	if (stream_list->session_parameters &&
+	    !find_camera_metadata_ro_entry(stream_list->session_parameters,
+					   ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fpsEntry) &&
+	    fpsEntry.count == 2)
+		sessionMaxFps = fpsEntry.data.i32[1];
+	if (!sessionMaxFps &&
+	    stream_list->operation_mode == CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE)
+		sessionMaxFps = 120;
+	if (sessionMaxFps > 0) {
+		config->minFrameDuration = 1000000 / sessionMaxFps;
+		LOG(HAL, Info) << "Session frame rate up to " << sessionMaxFps << " fps";
+	}
+
+	/*
 	 * Clear and remove any existing configuration from previous calls, and
 	 * ensure the required entries are available without further
 	 * reallocation.

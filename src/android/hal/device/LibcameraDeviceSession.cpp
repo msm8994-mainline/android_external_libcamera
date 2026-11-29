@@ -17,6 +17,7 @@
 #define LOG_TAG "LibcameraDeviceSession"
 #include <android/log.h>
 
+#include <algorithm>
 #include <set>
 #include <cutils/properties.h>
 #include <utils/Trace.h>
@@ -893,6 +894,13 @@ bool LibcameraDeviceSession::preProcessConfigurationLocked(
     }
 
     stream_list->operation_mode = (uint32_t) in_requestedConfiguration.operationMode;
+
+    // The session parameters (the frame rate range) pick the sensor mode.
+    // They point into in_requestedConfiguration, which outlives the call.
+    const camera_metadata_t *sessionParams = nullptr;
+    if (!in_requestedConfiguration.sessionParams.metadata.empty() &&
+        convertFromAidl(in_requestedConfiguration.sessionParams, &sessionParams))
+        stream_list->session_parameters = sessionParams;
     stream_list->num_streams = in_requestedConfiguration.streams.size();
     streams->resize(stream_list->num_streams);
     stream_list->streams = streams->data();
@@ -1665,6 +1673,23 @@ ScopedAStatus LibcameraDeviceSession::isReconfigurationRequired(
 
         int oldResult = find_camera_metadata_ro_entry(oldParams, tag, &oldEntry);
         int newResult = find_camera_metadata_ro_entry(newParams, tag, &newEntry);
+
+        // Only the highest frame rate of the range picks the sensor mode,
+        // and up to 30 fps (or without a range) the camera runs the same
+        // modes: other changes of the range need no reconfiguration.
+        if (tag == ANDROID_CONTROL_AE_TARGET_FPS_RANGE) {
+            auto sessionMaxFps = [](int result, const camera_metadata_ro_entry_t &entry) {
+                int32_t fps = result == 0 && entry.count == 2 ? entry.data.i32[1] : 0;
+                return std::max(fps, 30);
+            };
+            if (sessionMaxFps(oldResult, oldEntry) != sessionMaxFps(newResult, newEntry)) {
+                ALOGD("%s: Highest frame rate changed, reconfiguration required",
+                      __FUNCTION__);
+                *_aidl_return = true;
+                break;
+            }
+            continue;
+        }
 
         // If parameter presence changed
         if ((oldResult == 0) != (newResult == 0)) {
