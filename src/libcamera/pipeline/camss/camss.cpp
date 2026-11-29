@@ -1229,6 +1229,22 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 		format.planes[0].bpl = stride;
 		format.planes[0].size = stride * cfg.size.height * 3 / 2;
 
+		/*
+		 * Video nodes place the chroma after the luma lines rounded up
+		 * to 32 when the buffer covers those and the chroma lines
+		 * rounded up to 16, the Venus encoder layout. Other paddings
+		 * can't be written.
+		 */
+		const unsigned int paddedLines = utils::alignUp(cfg.size.height, 32);
+		const unsigned int paddedSize =
+			stride * (paddedLines + utils::alignUp((cfg.size.height + 1) / 2, 16));
+		if (cfg.lumaLines && cfg.lumaLines != cfg.size.height) {
+			if (cfg.lumaLines == paddedLines)
+				format.planes[0].size = paddedSize;
+			else
+				cfg.lumaLines = 0;
+		}
+
 		int ret = path.video->tryFormat(&format);
 		if (ret)
 			return Invalid;
@@ -1237,6 +1253,12 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 			LOG(Camss, Error) << path.video->deviceNode() << " gives "
 					  << format << " for " << cfg.size;
 			return Invalid;
+		}
+
+		if (cfg.lumaLines && format.planes[0].size < paddedSize) {
+			LOG(Camss, Debug) << path.video->deviceNode()
+					  << " can't pad the luma plane";
+			cfg.lumaLines = 0;
 		}
 
 		cfg.stride = format.planes[0].bpl;
