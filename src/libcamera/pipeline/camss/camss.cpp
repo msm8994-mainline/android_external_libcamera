@@ -65,8 +65,21 @@ LOG_DEFINE_CATEGORY(Camss)
 
 namespace {
 
-/* Params and stats buffers per camera, and the most requests in flight */
-constexpr unsigned int kCamssBufferCount = 8;
+/*
+ * Params and stats buffers per camera, and the most requests in flight. The
+ * buffer counts of the streams, which bound what Android keeps in flight,
+ * stay below it.
+ */
+constexpr unsigned int kCamssBufferCount = 16;
+
+/*
+ * Image buffers a stream asks Android for. A request holds its buffer from
+ * before its parameters are computed until its statistics are processed, a
+ * frame after the image is written. At 30 fps six keep one queued on the
+ * video node at every frame start; faster sessions take the maximum.
+ */
+constexpr unsigned int kCamssStreamBufferCount = 6;
+constexpr unsigned int kCamssMaxStreamBufferCount = 16;
 
 constexpr Size kCamssMinSize = { 160, 120 };
 
@@ -1180,6 +1193,16 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	const int64_t minDuration = minFrameDuration.value_or(1000000 / 30);
 
 	sensorMode_ = data_->sensorModeFor(needed, minDuration);
+
+	/*
+	 * A request holds its image buffer for about the same time whatever
+	 * the frame rate, so a session faster than 30 fps needs more of them
+	 * to keep one queued at every frame start: it takes the maximum.
+	 */
+	const unsigned int fps = (1000000 + minDuration / 2) / std::max<int64_t>(minDuration, 1);
+	const unsigned int fps30 = std::max<unsigned int>(1, divRoundUp(fps, 30));
+	const unsigned int bufferCount =
+		std::min(fps30 > 1 ? kCamssMaxStreamBufferCount : kCamssStreamBufferCount, kCamssBufferCount);
 	if (!sensorMode_)
 		return Invalid;
 
@@ -1220,7 +1243,7 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 		cfg.frameSize = format.planes[0].size;
 
 		if (!cfg.bufferCount)
-			cfg.bufferCount = 4;
+			cfg.bufferCount = bufferCount;
 
 		cfg.setStream(const_cast<Stream *>(&path.stream));
 
@@ -1302,7 +1325,7 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera,
 		StreamConfiguration cfg{ StreamFormats{ streamFormats } };
 		cfg.pixelFormat = formats::NV12;
 		cfg.size = size;
-		cfg.bufferCount = 4;
+		cfg.bufferCount = kCamssStreamBufferCount;
 
 		config->addConfiguration(cfg);
 	}
