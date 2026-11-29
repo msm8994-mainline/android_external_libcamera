@@ -94,6 +94,7 @@ public:
 	std::size_t size() const;
 
 	std::optional<SensorConfiguration> sensorConfig;
+	std::optional<int64_t> minFrameDuration;
 	Orientation orientation;
 
 protected:

@@ -534,6 +534,23 @@ CameraConfiguration::Status CameraConfiguration::validateColorSpaces(ColorSpaceF
 }
 
 /**
+ * \var CameraConfiguration::minFrameDuration
+ * \brief The shortest frame duration the application intends to use
+ *
+ * The minFrameDuration member tells, in microseconds as for the
+ * controls::FrameDurationLimits control, the shortest frame duration the
+ * application will ask for while the camera runs with this configuration,
+ * which is the highest frame rate it wants. Pipeline handlers that choose
+ * between sensor modes may use it to pick a mode able to run that fast, as
+ * the frame duration controls can only vary the frame duration within the
+ * limits of the mode the camera was configured with.
+ *
+ * It is a hint: when it is not set, or no mode runs that fast, the pipeline
+ * handler chooses as it would otherwise, and the FrameDurationLimits control
+ * reports the limits of the configured mode.
+ */
+
+/**
  * \var CameraConfiguration::sensorConfig
  * \brief The camera sensor configuration
  *
