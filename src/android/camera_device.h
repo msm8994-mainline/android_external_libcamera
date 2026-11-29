@@ -91,6 +91,8 @@ private:
 	createFrameBuffer(const buffer_handle_t camera3buffer,
 			  libcamera::PixelFormat pixelFormat,
 			  const libcamera::Size &size);
+	unsigned int androidLumaLines(const camera3_stream_t *stream,
+				      const libcamera::PixelFormat &format);
 	bool androidLayoutMatches(const camera3_stream_t *stream,
 				  const libcamera::StreamConfiguration &cfg);
 	void abortRequest(Camera3RequestDescriptor *descriptor) const;
@@ -124,7 +126,7 @@ private:
 
 	/* Width, height, HAL format, usage, libcamera format and stride */
 	using LayoutKey = std::tuple<uint32_t, uint32_t, int, uint64_t,
-				     uint32_t, unsigned int>;
+				     uint32_t, unsigned int, unsigned int>;
 	std::map<LayoutKey, bool> layoutMatches_;
 
 	libcamera::Mutex descriptorsMutex_ LIBCAMERA_TSA_ACQUIRED_AFTER(stateMutex_);

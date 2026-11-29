@@ -704,11 +704,20 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		 * If a CameraStream with the same size and format as the
 		 * current stream has already been requested, associate the two.
 		 */
+		/*
+		 * Video encoder buffers are laid out unlike the others (padded
+		 * lines), so a camera with a second output writes them as a
+		 * stream of their own rather than copying from a shared one.
+		 * Cameras with a single output derive them all again below.
+		 */
+		const bool encoder = stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER;
 		auto iter = std::find_if(
 			streamConfigs.begin(), streamConfigs.end(),
-			[&size, &format](const Camera3StreamConfig &streamConfig) {
+			[&size, &format, encoder](const Camera3StreamConfig &streamConfig) {
+				const camera3_stream_t *first = streamConfig.streams[0].stream;
 				return streamConfig.config.size == size &&
-				       streamConfig.config.pixelFormat == format;
+				       streamConfig.config.pixelFormat == format &&
+				       !!(first->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) == encoder;
 			});
 		if (iter != streamConfigs.end()) {
 			/* Add usage to copy the buffer in streams[0] to stream. */
@@ -726,6 +735,8 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
 		streamConfig.streams = { { stream, type } };
 		streamConfig.config.size = size;
 		streamConfig.config.pixelFormat = format;
+		if (type == CameraStream::Type::Direct)
+			streamConfig.config.lumaLines = androidLumaLines(stream, format);
 		streamConfigs.push_back(std::move(streamConfig));
 	}
 
@@ -924,7 +935,8 @@ bool CameraDevice::androidLayoutMatches(const camera3_stream_t *stream,
 					const StreamConfiguration &cfg)
 {
 	const LayoutKey key{ stream->width, stream->height, stream->format,
-			     stream->usage, cfg.pixelFormat.fourcc(), cfg.stride };
+			     stream->usage, cfg.pixelFormat.fourcc(), cfg.stride,
+			     cfg.lumaLines };
 	auto it = layoutMatches_.find(key);
 	if (it != layoutMatches_.end())
 		return it->second;
@@ -951,19 +963,49 @@ bool CameraDevice::androidLayoutMatches(const camera3_stream_t *stream,
 			const unsigned int stride = cfg.stride * info.stride(size.width, i, 1) /
 						    info.stride(size.width, 0, 1);
 			const unsigned int planeSize = info.planeSize(size.height, i, stride);
+			/* Luma lines padded on request (lumaLines) */
+			const unsigned int planeSpan = i == 0 && cfg.lumaLines > size.height
+							       ? stride * cfg.lumaLines
+							       : planeSize;
 			const auto &layout = (*layouts)[i];
 
 			if (layout.offset != offset || layout.stride != stride ||
 			    layout.size < planeSize)
 				matches = false;
 
-			offset += planeSize;
+			offset += planeSpan;
 		}
 	}
 
 	layoutMatches_[key] = matches;
 
 	return matches;
+}
+
+/*
+ * The luma lines of the NV12 buffers gralloc allocates for an Android stream,
+ * when it pads them past the image height (video encoder buffers), else 0.
+ * Asked of the camera before validation so it can write such buffers.
+ */
+unsigned int CameraDevice::androidLumaLines(const camera3_stream_t *stream,
+					     const PixelFormat &format)
+{
+	if (format != formats::NV12)
+		return 0;
+
+	const Size size(stream->width, stream->height);
+	PlatformFrameBufferAllocator allocator(this);
+	auto layouts = allocator.probeLayout(stream->format, size, stream->usage);
+	if (!layouts || layouts->size() != 2)
+		return 0;
+
+	const auto &luma = (*layouts)[0];
+	const auto &chroma = (*layouts)[1];
+	if (luma.offset != 0 || !luma.stride || chroma.offset % luma.stride)
+		return 0;
+
+	const unsigned int lines = chroma.offset / luma.stride;
+	return lines > size.height ? lines : 0;
 }
 
 std::unique_ptr<HALFrameBuffer>
