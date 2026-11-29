@@ -127,6 +127,16 @@ struct CamssPath {
 	bool enabled = false;
 };
 
+/* A sensor mode: a frame size, and a frame interval set after the format */
+struct CamssSensorMode {
+	Size size;
+	std::optional<struct v4l2_fract> interval;
+	/* Shortest frame duration, in microseconds */
+	int64_t minFrameDuration;
+	/* Area of the pixel array the mode reads out */
+	Rectangle analogCrop;
+};
+
 struct CamssFrameInfo {
 	Request *request;
 	FrameBuffer *paramsBuffer;
@@ -149,7 +159,10 @@ public:
 	int loadIPA();
 
 	unsigned int bayerCode() const;
-	Size sensorSizeFor(const Size &output, unsigned int code) const;
+	void probeSensorModes();
+	const CamssSensorMode *sensorModeFor(const Size &output,
+					     int64_t minFrameDuration) const;
+	int applySensorMode(const CamssSensorMode &mode);
 	Size maxOutputSize() const;
 
 	bool hasView() const { return paths_[kPathView].video != nullptr; }
@@ -206,6 +219,8 @@ public:
 
 	std::map<unsigned int, CamssFrameInfo> frameInfos_;
 
+	std::vector<CamssSensorMode> sensorModes_;
+
 	bool running_;
 	bool videoStreaming_;
 };
@@ -221,6 +236,7 @@ public:
 	Status validate() override;
 
 	V4L2SubdeviceFormat sensorFormat_;
+	const CamssSensorMode *sensorMode_ = nullptr;
 	Transform combinedTransform_;
 
 private:
@@ -359,6 +375,8 @@ int CamssCameraData::init(MediaDevice *media, MediaEntity *sensor,
 
 	properties_ = sensor_->properties();
 
+	probeSensorModes();
+
 	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
 	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
@@ -436,40 +454,220 @@ unsigned int CamssCameraData::bayerCode() const
 }
 
 /*
- * Sensor mode for an output size. 4:3 (and narrower) outputs take the full
- * array. Wider outputs take the smallest mode of about the same aspect ratio
- * that covers them, so 1080p comes from a native 16:9 mode; failing that, the
- * full array cropped.
+ * The modes of the sensor, with the frame rate each one reaches. Formats of
+ * the same size may differ by frame interval only (the ov13860 has a 30 and a
+ * 60 fps 1920x1080 mode, the format selecting the first one), so each frame
+ * interval the sensor lists beside the one its format selects is a mode too.
+ * The sensor does not stream yet, so its format can be set freely here.
  */
-Size CamssCameraData::sensorSizeFor(const Size &output, unsigned int code) const
+void CamssCameraData::probeSensorModes()
 {
-	std::vector<Size> sizes = sensor_->sizes(code);
-	if (sizes.empty())
-		return {};
+	unsigned int code = bayerCode();
+	if (!code)
+		return;
 
-	Size full = *std::max_element(sizes.begin(), sizes.end(),
-				      [](const Size &a, const Size &b) {
-					      return a.width * a.height < b.width * b.height;
-				      });
+	V4L2Subdevice *subdev = sensor_->device();
+	const V4L2Subdevice::Stream stream = sensor_->imageStream();
 
-	double outputRatio = static_cast<double>(output.width) / output.height;
-	if (outputRatio < 1.5)
-		return full;
+	auto addMode = [&](const Size &size, std::optional<struct v4l2_fract> interval) {
+		IPACameraSensorInfo info;
+		if (sensor_->sensorInfo(&info) || !info.pixelRate)
+			return;
 
-	Size best;
-	for (const Size &size : sizes) {
-		if (size.width < output.width || size.height < output.height)
+		CamssSensorMode mode;
+		mode.size = size;
+		mode.interval = interval;
+		mode.minFrameDuration = static_cast<uint64_t>(info.minLineLength) *
+					info.minFrameLength * 1000000 / info.pixelRate;
+		mode.analogCrop = info.analogCrop;
+		sensorModes_.push_back(mode);
+	};
+
+	for (const Size &size : sensor_->sizes(code)) {
+		V4L2SubdeviceFormat format{};
+		format.code = code;
+		format.size = size;
+		if (sensor_->setFormat(&format) || format.size != size)
 			continue;
 
-		double ratio = static_cast<double>(size.width) / size.height;
-		if (std::abs(ratio / outputRatio - 1.0) > 0.05)
-			continue;
+		addMode(size, std::nullopt);
 
-		if (best.isNull() || size.width * size.height < best.width * best.height)
-			best = size;
+		struct v4l2_fract current = {};
+		bool hasCurrent = !subdev->getFrameInterval(stream, &current);
+
+		for (struct v4l2_fract interval : subdev->frameIntervals(stream, code, size)) {
+			if (hasCurrent &&
+			    static_cast<uint64_t>(interval.numerator) * current.denominator ==
+			    static_cast<uint64_t>(current.numerator) * interval.denominator)
+				continue;
+
+			if (subdev->setFrameInterval(stream, &interval))
+				continue;
+
+			subdev->updateControlInfo();
+			addMode(size, interval);
+
+			/* Back to the mode the format selects */
+			format.size = size;
+			sensor_->setFormat(&format);
+		}
+	}
+}
+
+/*
+ * The sensor mode for the size the streams need and the shortest frame
+ * duration wanted. 4:3 (and narrower) outputs take the full array when it is
+ * fast enough. Wider ones take a mode of about the same aspect ratio that
+ * covers them, failing that any mode that covers them.
+ *
+ * Among the modes fast enough, the one that reads the largest area of the
+ * array keeps the field of view (720p comes from the binned 1080p mode, not
+ * the cropped 720p one), then the smallest, then the slowest, which runs the
+ * sensor and the VFE at the lowest clock. When none is fast enough, the
+ * fastest.
+ */
+const CamssSensorMode *CamssCameraData::sensorModeFor(const Size &output,
+						      int64_t minFrameDuration) const
+{
+	if (sensorModes_.empty())
+		return nullptr;
+
+	auto covers = [&](const CamssSensorMode &mode) {
+		return mode.size.width >= output.width && mode.size.height >= output.height;
+	};
+	auto fastEnough = [&](const CamssSensorMode &mode) {
+		return mode.minFrameDuration * 100 <= minFrameDuration * 101;
+	};
+
+	const CamssSensorMode *full = &sensorModes_[0];
+	for (const CamssSensorMode &mode : sensorModes_) {
+		if (area(mode.size) > area(full->size) ||
+		    (mode.size == full->size && mode.minFrameDuration < full->minFrameDuration))
+			full = &mode;
 	}
 
-	return best.isNull() ? full : best;
+	const double outputRatio = static_cast<double>(output.width) / output.height;
+	auto aspectMatches = [&](const CamssSensorMode &mode) {
+		double ratio = static_cast<double>(mode.size.width) / mode.size.height;
+		return std::abs(ratio / outputRatio - 1.0) <= 0.05;
+	};
+
+	/*
+	 * The mode chosen by size alone: the full array for 4:3 and narrower
+	 * outputs, else the smallest mode of about the same aspect ratio that
+	 * covers them, else the full array, each at the frame interval its
+	 * format selects. A session is only moved off it for a frame rate it
+	 * can't reach.
+	 */
+	Size baseSize = full->size;
+	if (outputRatio >= 1.5) {
+		Size best;
+		for (const CamssSensorMode &mode : sensorModes_) {
+			if (covers(mode) && aspectMatches(mode) &&
+			    (best.isNull() || area(mode.size) < area(best)))
+				best = mode.size;
+		}
+		if (!best.isNull())
+			baseSize = best;
+	}
+
+	for (const CamssSensorMode &mode : sensorModes_) {
+		if (mode.size == baseSize && !mode.interval) {
+			if (fastEnough(mode))
+				return &mode;
+			break;
+		}
+	}
+
+	std::vector<const CamssSensorMode *> candidates;
+
+	if (outputRatio < 1.5) {
+		if (fastEnough(*full))
+			return full;
+	} else {
+		for (const CamssSensorMode &mode : sensorModes_) {
+			if (covers(mode) && aspectMatches(mode))
+				candidates.push_back(&mode);
+		}
+	}
+
+	if (candidates.empty()) {
+		for (const CamssSensorMode &mode : sensorModes_) {
+			if (covers(mode))
+				candidates.push_back(&mode);
+		}
+	}
+
+	if (candidates.empty())
+		return full;
+
+	const bool anyFastEnough = std::any_of(candidates.begin(), candidates.end(),
+					       [&](const CamssSensorMode *m) { return fastEnough(*m); });
+
+	const CamssSensorMode *best = nullptr;
+	for (const CamssSensorMode *mode : candidates) {
+		if (anyFastEnough && !fastEnough(*mode))
+			continue;
+
+		if (!best) {
+			best = mode;
+			continue;
+		}
+
+		if (!anyFastEnough) {
+			if (mode->minFrameDuration != best->minFrameDuration) {
+				if (mode->minFrameDuration < best->minFrameDuration)
+					best = mode;
+				continue;
+			}
+		}
+
+		const uint64_t modeCrop = area(mode->analogCrop.size());
+		const uint64_t bestCrop = area(best->analogCrop.size());
+		if (modeCrop != bestCrop) {
+			if (modeCrop > bestCrop)
+				best = mode;
+			continue;
+		}
+
+		if (area(mode->size) != area(best->size)) {
+			if (area(mode->size) < area(best->size))
+				best = mode;
+			continue;
+		}
+
+		if (mode->minFrameDuration > best->minFrameDuration)
+			best = mode;
+	}
+
+	return best;
+}
+
+/* Set the frame interval of a mode, after the format, and see what it gives */
+int CamssCameraData::applySensorMode(const CamssSensorMode &mode)
+{
+	if (!mode.interval)
+		return 0;
+
+	V4L2Subdevice *subdev = sensor_->device();
+	struct v4l2_fract interval = *mode.interval;
+	int ret = subdev->setFrameInterval(sensor_->imageStream(), &interval);
+	if (ret)
+		return ret;
+
+	if (static_cast<uint64_t>(interval.numerator) * mode.interval->denominator !=
+	    static_cast<uint64_t>(mode.interval->numerator) * interval.denominator) {
+		LOG(Camss, Error) << "Sensor frame interval " << interval.numerator
+				  << "/" << interval.denominator << " instead of "
+				  << mode.interval->numerator << "/"
+				  << mode.interval->denominator;
+		return -EINVAL;
+	}
+
+	/* The mode changes the pixel rate, and the blanking and exposure ranges */
+	subdev->updateControlInfo();
+
+	return 0;
 }
 
 Size CamssCameraData::maxOutputSize() const
@@ -978,10 +1176,15 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
 	for (const StreamConfiguration &cfg : config_)
 		needed.expandTo(cfg.size);
 
-	sensorFormat_.code = code;
-	sensorFormat_.size = data_->sensorSizeFor(needed, code);
-	if (sensorFormat_.size.isNull())
+	/* 30 fps unless the application asks for faster */
+	const int64_t minDuration = minFrameDuration.value_or(1000000 / 30);
+
+	sensorMode_ = data_->sensorModeFor(needed, minDuration);
+	if (!sensorMode_)
 		return Invalid;
+
+	sensorFormat_.code = code;
+	sensorFormat_.size = sensorMode_->size;
 
 	for (unsigned int i = 0; i < config_.size(); i++) {
 		StreamConfiguration &cfg = config_[i];
@@ -1143,6 +1346,13 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 	if (ret)
 		return ret;
 
+	/* The format selects the default interval of its size */
+	if (config->sensorMode_) {
+		ret = data->applySensorMode(*config->sensorMode_);
+		if (ret)
+			return ret;
+	}
+
 	const unsigned int bayer = format.code;
 	const Size sensorSize = format.size;
 
@@ -1238,7 +1448,12 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
 
 	data->updateControls(ipaControls);
 
-	LOG(Camss, Info) << camera->id() << ": sensor " << format;
+	LOG(Camss, Info) << camera->id() << ": sensor " << format
+			 << (config->sensorMode_ && config->sensorMode_->interval
+				     ? " at its faster frame interval" : "")
+			 << ", up to "
+			 << (config->sensorMode_ ? 1e6 / config->sensorMode_->minFrameDuration : 0)
+			 << " fps";
 
 	return 0;
 }
