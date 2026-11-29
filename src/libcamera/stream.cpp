@@ -280,7 +280,7 @@ SizeRange StreamFormats::range(const PixelFormat &pixelformat) const
  * handlers provide StreamFormats.
  */
 StreamConfiguration::StreamConfiguration()
-	: pixelFormat(0), stride(0), frameSize(0), bufferCount(0),
+	: pixelFormat(0), stride(0), frameSize(0), lumaLines(0), bufferCount(0),
 	  stream_(nullptr)
 {
 }
@@ -289,7 +289,7 @@ StreamConfiguration::StreamConfiguration()
  * \brief Construct a configuration with stream formats
  */
 StreamConfiguration::StreamConfiguration(const StreamFormats &formats)
-	: pixelFormat(0), stride(0), frameSize(0), bufferCount(0),
+	: pixelFormat(0), stride(0), frameSize(0), lumaLines(0), bufferCount(0),
 	  stream_(nullptr), formats_(formats)
 {
 }
@@ -323,6 +323,19 @@ StreamConfiguration::StreamConfiguration(const StreamFormats &formats)
  * frame of an image buffer for this stream. This total includes the bytes
  * required for all image planes. The value is valid after successfully
  * validating the configuration with a call to CameraConfiguration::validate().
+ */
+
+/**
+ * \var StreamConfiguration::lumaLines
+ * \brief Lines of the luma plane in the buffer for semi-planar YUV formats
+ *
+ * Some buffer allocators pad the luma plane of NV12 buffers to more lines
+ * than the image height, with the chroma plane after the padding. An
+ * application that wants the camera to write such buffers sets the number
+ * of luma lines before validating the configuration. A pipeline handler that
+ * can write that layout keeps the value and accounts for it in frameSize,
+ * otherwise it resets it to 0. The default of 0 places the chroma plane right
+ * after the image lines.
  */
 
 /**

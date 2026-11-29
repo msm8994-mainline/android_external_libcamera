@@ -45,6 +45,7 @@ struct StreamConfiguration {
 	Size size;
 	unsigned int stride;
 	unsigned int frameSize;
+	unsigned int lumaLines;
 
 	unsigned int bufferCount;
 
