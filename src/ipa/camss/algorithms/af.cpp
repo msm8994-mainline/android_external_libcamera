@@ -79,6 +79,7 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
 	rescanRatio_ = tuningData["rescanRatio"].get<double>().value_or(0.7);
 	rescanFrames_ = tuningData["rescanFrames"].get<unsigned int>().value_or(3);
 	minContrast_ = tuningData["minContrast"].get<double>().value_or(0.15);
+	minSharpness_ = tuningData["minSharpness"].get<double>().value_or(20.0);
 
 	context.ctrlMap[&controls::AfMode] =
 		ControlInfo(controls::AfModeValues, controls::AfModeContinuous);
@@ -133,6 +134,7 @@ int Af::configure(IPAContext &context,
 	window_ = Rectangle{};
 	setWindow(window_);
 	moveTo(context, infinity_);
+	restPos_ = pos_;
 	startScan(context);
 
 	return 0;
@@ -247,7 +249,6 @@ void Af::startScan(IPAContext &context)
 {
 	phase_ = Phase::Coarse;
 	state_ = controls::AfStateScanning;
-	scanStartPos_ = pos_;
 	best_ = 0;
 	worst_ = 0;
 	bestPos_ = searchMin_;
@@ -260,12 +261,19 @@ void Af::finishScan(IPAContext &context)
 	phase_ = Phase::Idle;
 
 	/*
-	 * A flat curve means nothing in the window has detail to focus on:
-	 * its maximum is noise, so keep the lens where it was before the
-	 * scan instead of parking it at a random position.
+	 * A flat curve, or a peak no higher than the filter's response to
+	 * noise, means nothing in the window has detail to focus on. Noise
+	 * alone can vary a lot over a scan, so the contrast of the curve
+	 * doesn't tell on a dark or blank window. Keep the lens where it last
+	 * rested instead of parking it at a random position.
 	 */
-	bool ok = best_ > 0 && (best_ - worst_) / best_ >= minContrast_;
-	moveTo(context, ok ? bestPos_ : scanStartPos_);
+	double pixels = static_cast<double>(bfRegion_.width) * bfRegion_.height *
+			kGridH * kGridV;
+	bool ok = best_ > 0 && best_ >= minSharpness_ * pixels &&
+		  (best_ - worst_) / best_ >= minContrast_;
+	if (ok)
+		restPos_ = bestPos_;
+	moveTo(context, restPos_);
 	state_ = ok ? controls::AfStateFocused : controls::AfStateFailed;
 	focused_ = best_;
 }
@@ -344,8 +352,10 @@ void Af::queueRequest(IPAContext &context,
 
 	if (mode_ == controls::AfModeManual) {
 		const auto &lens = controls.get(controls::LensPosition);
-		if (lens)
+		if (lens) {
 			moveTo(context, dioptresToPos(*lens));
+			restPos_ = pos_;
+		}
 		return;
 	}
 

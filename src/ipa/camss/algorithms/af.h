@@ -60,6 +60,7 @@ private:
 	double rescanRatio_ = 0.7;
 	unsigned int rescanFrames_ = 3;
 	double minContrast_ = 0.15;
+	double minSharpness_ = 20.0;
 
 	/* Configuration */
 	bool enabled_ = false;
@@ -76,8 +77,8 @@ private:
 	Phase phase_ = Phase::Idle;
 	int32_t pos_ = 0;
 	int32_t bestPos_ = 0;
-	/* Lens position when the scan started, kept if it finds nothing */
-	int32_t scanStartPos_ = 0;
+	/* Where the lens last came to rest, restored if a scan finds nothing */
+	int32_t restPos_ = 0;
 	/* Duration of the last frame, in microseconds */
 	double frameDurationUs_ = 0.0;
 	double best_ = 0;
