@@ -9,6 +9,7 @@
 
 #include "agc.h"
 
+#include <algorithm>
 #include <vector>
 
 #include <libcamera/base/log.h>
@@ -29,6 +30,18 @@ LOG_DEFINE_CATEGORY(CamssAgc)
 /* Histogram bins handed to the AGC (the hardware has 4096) */
 static constexpr unsigned int kHistBins = 256;
 
+/*
+ * Auto exposure has converged by this frame of a session: don't remember the
+ * values of a camera closed before that
+ */
+static constexpr uint32_t kRememberFromFrame = 20;
+
+/* Starting point of a camera that hasn't run yet: dim indoor light */
+static constexpr utils::Duration kDefaultStartExposure = std::chrono::milliseconds(66);
+
+/* Longest frame to start with, until a request asks for a shorter one */
+static constexpr utils::Duration kStartFrameDuration = std::chrono::microseconds(33333);
+
 int Agc::init(IPAContext &context, const ValueNode &tuningData)
 {
 	return agc_.init(tuningData, context.camHelper.get(), {
@@ -41,16 +54,67 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
 int Agc::configure(IPAContext &context,
 		   [[maybe_unused]] const IPACameraSensorInfo &configInfo)
 {
-	return agc_.configure(context.configuration.agc, context.activeState.agc, {
+	int ret = agc_.configure(context.configuration.agc, context.activeState.agc, {
 		.sensorInfo = context.sensorInfo,
 		.sensorControls = context.sensorControls,
 		.ctrlMap = context.ctrlMap,
 	});
+	if (ret)
+		return ret;
+
+	seed(context.configuration.agc, context.activeState.agc,
+	     kStartFrameDuration);
+
+	return 0;
 }
 
-void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+/*
+ * Start from where auto exposure last was, instead of the lowest gain and the
+ * sensor's default exposure, which leave the first second of the picture
+ * nearly black. The total is split again for the limits of this mode and for
+ * frames of at most frameDuration.
+ */
+void Agc::seed(const agc::Session &session, agc::ActiveState &state,
+	       utils::Duration frameDuration) const
+{
+	if (!session.autoAllowed)
+		return;
+
+	utils::Duration total = lastExposure_ ? lastExposure_ : kDefaultStartExposure;
+
+	/*
+	 * Leave room within the frame. The mode may be capable of shorter
+	 * frames than are asked for: the frame is lengthened to suit.
+	 */
+	utils::Duration maxTime =
+		std::max(frameDuration, session.minFrameDuration) * 0.9;
+	utils::Duration time = std::clamp(total, session.minExposureTime,
+					  std::max(maxTime, session.minExposureTime));
+
+	uint32_t lines = std::max<uint32_t>(1, time / session.lineDuration);
+	time = lines * session.lineDuration;
+
+	double gain = std::clamp(total / time, session.minAnalogueGain,
+				 session.maxAnalogueGain);
+
+	state.automatic.exposure = lines;
+	state.automatic.gain = gain;
+	state.automatic.digitalGain = std::max(1.0, total / (time * gain));
+}
+
+void Agc::queueRequest(IPAContext &context, const uint32_t frame,
 		       IPAFrameContext &frameContext, const ControlList &controls)
 {
+	/* A start asking for a high frame rate needs a shorter exposure */
+	const auto &limits = controls.get(controls::FrameDurationLimits);
+	if (frame == 0 && limits) {
+		const utils::Duration longest =
+			std::chrono::microseconds((*limits).back());
+		if (longest > utils::Duration(0) && longest < kStartFrameDuration)
+			seed(context.configuration.agc, context.activeState.agc,
+			     longest);
+	}
+
 	agc_.queueRequest(context.configuration.agc, context.activeState.agc,
 			  frameContext.agc, controls);
 }
@@ -84,7 +148,7 @@ private:
 
 } /* namespace */
 
-void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+void Agc::process(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, const Vfe46Stats *stats,
 		  ControlList &metadata)
 {
@@ -119,6 +183,16 @@ void Agc::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 				     .exposure = frameContext.sensor.exposure,
 				     .gain = frameContext.sensor.gain,
 			     } }, metadata);
+
+		const auto &state = context.activeState.agc;
+		if (frame >= kRememberFromFrame && state.autoExposureEnabled &&
+		    state.autoGainEnabled)
+			lastExposure_ = state.automatic.exposure *
+					context.configuration.agc.lineDuration *
+					state.automatic.gain *
+					state.automatic.quantizationGain *
+					state.automatic.digitalGain;
+
 		return;
 	}
 

@@ -47,6 +47,7 @@ public:
 		 const ControlInfoMap &lensControls,
 		 ControlInfoMap *ipaControls) override;
 	int start() override;
+	void startControls(const uint32_t frame, ControlList *sensorControls) override;
 	void stop() override;
 	int configure(const IPAConfigInfo &ipaConfig,
 		      ControlInfoMap *ipaControls) override;
@@ -131,6 +132,37 @@ int IPACamss::init(const IPASettings &settings,
 int IPACamss::start()
 {
 	return 0;
+}
+
+void IPACamss::startControls([[maybe_unused]] const uint32_t frame,
+			     ControlList *sensorControls)
+{
+	const agc::ActiveState &agc = context_.activeState.agc;
+
+	ControlList ctrls(context_.sensorControls);
+	agc::prepareControls(ctrls, context_.camHelper.get(),
+			     agc.automatic.exposure, agc.automatic.gain);
+
+	/*
+	 * The mode's default frame length may be too short for the exposure,
+	 * the 8 ms frames of a 120 fps mode: make the frame long enough, with
+	 * the margin the sensor keeps between exposure and frame length.
+	 */
+	const auto vblank = context_.sensorControls.find(V4L2_CID_VBLANK);
+	const auto exposure = context_.sensorControls.find(V4L2_CID_EXPOSURE);
+	if (vblank != context_.sensorControls.end() &&
+	    exposure != context_.sensorControls.end()) {
+		const int32_t height = context_.sensorInfo.outputSize.height;
+		const int32_t margin = height + vblank->second.def().get<int32_t>() -
+				       exposure->second.max().get<int32_t>();
+		const int32_t needed = static_cast<int32_t>(agc.automatic.exposure) +
+				       margin - height;
+		ctrls.set(V4L2_CID_VBLANK,
+			  std::clamp(needed, vblank->second.def().get<int32_t>(),
+				     vblank->second.max().get<int32_t>()));
+	}
+
+	*sensorControls = std::move(ctrls);
 }
 
 void IPACamss::stop()

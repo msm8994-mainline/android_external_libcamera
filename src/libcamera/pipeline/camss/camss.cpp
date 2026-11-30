@@ -1611,6 +1611,23 @@ int PipelineHandlerCamss::start(Camera *camera, [[maybe_unused]] const ControlLi
 		return ret;
 	}
 
+	/*
+	 * The sensor starts streaming with the exposure auto exposure starts
+	 * from, not with what the last session left in it.
+	 */
+	ControlList sensorControls;
+	data->ipa_->startControls(0, &sensorControls);
+	/* The frame length bounds the exposure: it goes first, on its own */
+	int failed = 0;
+	if (sensorControls.contains(V4L2_CID_VBLANK)) {
+		ControlList frameLength(data->sensor_->controls());
+		frameLength.set(V4L2_CID_VBLANK,
+				sensorControls.get(V4L2_CID_VBLANK).get<int32_t>());
+		failed = data->sensor_->setControls(&frameLength);
+	}
+	if (data->sensor_->setControls(&sensorControls) || failed)
+		LOG(Camss, Warning) << "Failed to set the starting exposure";
+
 	data->delayedCtrls_->reset();
 
 	ret = data->paths_[kPathEnc].subdev->setFrameStartEnabled(true);

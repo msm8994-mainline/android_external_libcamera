@@ -38,6 +38,9 @@ interface IPACamssInterface {
 	mapBuffers(array<libcamera.IPABuffer> buffers);
 	unmapBuffers(array<uint32> ids);
 
+	/* The controls the sensor has to start streaming with */
+	startControls(uint32 frame) => (libcamera.ControlList sensorControls);
+
 	[async] queueRequest(uint32 frame, libcamera.ControlList reqControls);
 	[async] computeParams(uint32 frame, uint32 bufferId);
 	[async] processStats(uint32 frame, uint32 bufferId,

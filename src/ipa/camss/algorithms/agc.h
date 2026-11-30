@@ -31,7 +31,16 @@ public:
 		     ControlList &metadata) override;
 
 private:
+	void seed(const agc::Session &session, agc::ActiveState &state,
+		  utils::Duration frameDuration) const;
+
 	AgcAlgorithm agc_;
+	/*
+	 * Total exposure (time times all gains) auto exposure last settled on.
+	 * The algorithm lives as long as the camera is registered, so it
+	 * carries over to the next time this camera is opened or configured.
+	 */
+	utils::Duration lastExposure_{};
 };
 
 } /* namespace ipa::camss::algorithms */
