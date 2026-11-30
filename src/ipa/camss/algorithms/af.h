@@ -76,6 +76,10 @@ private:
 	Phase phase_ = Phase::Idle;
 	int32_t pos_ = 0;
 	int32_t bestPos_ = 0;
+	/* Lens position when the scan started, kept if it finds nothing */
+	int32_t scanStartPos_ = 0;
+	/* Duration of the last frame, in microseconds */
+	double frameDurationUs_ = 0.0;
 	double best_ = 0;
 	double worst_ = 0;
 	int32_t fineEnd_ = 0;

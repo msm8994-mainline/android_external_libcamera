@@ -234,9 +234,12 @@ void Af::moveTo(IPAContext &context, int32_t pos)
 		/*
 		 * Skip the statistics of the frames that may still see the
 		 * move: the frame being exposed when the lens is set, and the
-		 * one after while the actuator settles.
+		 * one after while the actuator settles. A frame of 40 ms or
+		 * more outlasts the settling (about 10 ms), so in low light,
+		 * where the frames are long and a scan would take seconds,
+		 * skipping the frame being exposed is enough.
 		 */
-		settle_ = 2;
+		settle_ = frameDurationUs_ >= 40000.0 ? 1 : 2;
 	}
 }
 
@@ -244,6 +247,7 @@ void Af::startScan(IPAContext &context)
 {
 	phase_ = Phase::Coarse;
 	state_ = controls::AfStateScanning;
+	scanStartPos_ = pos_;
 	best_ = 0;
 	worst_ = 0;
 	bestPos_ = searchMin_;
@@ -254,10 +258,14 @@ void Af::startScan(IPAContext &context)
 void Af::finishScan(IPAContext &context)
 {
 	phase_ = Phase::Idle;
-	moveTo(context, bestPos_);
 
-	/* A flat curve means nothing in the window has detail to focus on */
+	/*
+	 * A flat curve means nothing in the window has detail to focus on:
+	 * its maximum is noise, so keep the lens where it was before the
+	 * scan instead of parking it at a random position.
+	 */
 	bool ok = best_ > 0 && (best_ - worst_) / best_ >= minContrast_;
+	moveTo(context, ok ? bestPos_ : scanStartPos_);
 	state_ = ok ? controls::AfStateFocused : controls::AfStateFailed;
 	focused_ = best_;
 }
@@ -364,6 +372,8 @@ void Af::process(IPAContext &context,
 {
 	if (!enabled_)
 		return;
+
+	frameDurationUs_ = frameContext.agc.frameDuration.get<std::micro>();
 
 	metadata.set(controls::AfState, state_);
 	if (mode_ == controls::AfModeContinuous)
