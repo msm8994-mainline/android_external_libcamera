@@ -1088,8 +1088,17 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 		}
 		controls.set(controls::AfMode, mode);
 
+		/*
+		 * Apps may send AF_TRIGGER_START while the mode is still
+		 * continuous and switch to auto in the next request, as tap to
+		 * focus commonly does. Carry the lock request over to a scan in
+		 * auto mode, or the app waits for a lock that never comes.
+		 */
+		bool startPending = afLocked_ && mode == controls::AfModeAuto;
 		if (mode != controls::AfModeContinuous)
 			afLocked_ = false;
+		if (startPending)
+			controls.set(controls::AfTrigger, controls::AfTriggerStart);
 
 		if (settings.getEntry(ANDROID_CONTROL_AF_TRIGGER, &entry)) {
 			uint8_t trigger = entry.data.u8[0];
