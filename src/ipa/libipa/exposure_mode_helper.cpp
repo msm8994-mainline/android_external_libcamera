@@ -278,8 +278,15 @@ ExposureModeHelper::splitExposure(utils::Duration exposure) const
 	 * the rest of the exposure time to digital gain. If we were given no
 	 * stages to use then the default stageGain of 1.0 is used so that
 	 * exposure time is maxed before gain is touched at all.
+	 *
+	 * The exposure time of the last stage is the longest the mode allows:
+	 * a frame duration limit above it (a wide frame rate range) doesn't
+	 * lengthen the exposure further, the gain takes the rest.
 	 */
-	exposureTime = clampExposureTime(exposure / stageGain, &quantGain);
+	utils::Duration maxStageExposureTime = exposure / stageGain;
+	if (!exposureTimes_.empty())
+		maxStageExposureTime = std::min(maxStageExposureTime, exposureTimes_.back());
+	exposureTime = clampExposureTime(maxStageExposureTime, &quantGain);
 	gain = clampGain(exposure / exposureTime, &quantGain2);
 	quantGain *= quantGain2;
 
