@@ -50,9 +50,12 @@ private:
 	};
 
 	int loadRecords(const std::string &path, Mode &mode);
+	void writeGeometry(const Size &size, Vfe46Params *params) const;
 
 	std::vector<Mode> modes_;
 	const Mode *mode_ = nullptr;
+	/* Frame size the geometry blocks are rebuilt for, when mode_ is another size */
+	Size geometry_;
 	bool pending_ = false;
 };
 
