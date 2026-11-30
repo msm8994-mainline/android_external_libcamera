@@ -34,6 +34,8 @@ public:
 private:
 	/* WB gains are Q7 in the demosaic block (9 bits) */
 	AwbAlgorithm<UQ<2, 7>> awbAlgo_;
+	/* Most digital gain applied through the WB gains (tuning) */
+	double maxDigitalGain_ = 1.0;
 };
 
 } /* namespace ipa::camss::algorithms */

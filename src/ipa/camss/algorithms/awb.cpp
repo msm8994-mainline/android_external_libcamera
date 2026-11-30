@@ -10,6 +10,7 @@
 
 #include "awb.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <libcamera/base/log.h>
@@ -79,6 +80,8 @@ uint32_t q7(double v, unsigned int bits)
 
 int Awb::init(IPAContext &context, const ValueNode &tuningData)
 {
+	maxDigitalGain_ = tuningData["maxDigitalGain"].get<double>().value_or(1.0);
+
 	return awbAlgo_.init(tuningData, context.ctrlMap);
 }
 
@@ -107,8 +110,19 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 		      1U << 31 | q7(b, 9) << 15 | 9U << 9 | q7(r, 9));
 	params->write(kDemosaicWbInvGain,
 		      q7(1.0 / b, 9) << 15 | q7(1.0 / r, 9));
-	params->write(kWbGain0, q7(b, 12) << 16 | q7(1.0, 12));
-	params->write(kWbGain1, q7(r, 12));
+	/*
+	 * The digital gain the AGC asks for beyond the sensor's analogue gain
+	 * goes through the white balance gains, which follow the statistics
+	 * the AGC measures.
+	 */
+	const auto &agc = context.activeState.agc;
+	double d = 1.0;
+	if (agc.autoExposureEnabled && agc.autoGainEnabled)
+		d = std::clamp(agc.automatic.digitalGain * agc.automatic.quantizationGain,
+			       1.0, maxDigitalGain_);
+
+	params->write(kWbGain0, q7(b * d, 12) << 16 | q7(d, 12));
+	params->write(kWbGain1, q7(r * d, 12));
 }
 
 void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
