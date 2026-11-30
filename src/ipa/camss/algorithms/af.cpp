@@ -191,11 +191,12 @@ bool Af::setWindow(const Rectangle &window)
 }
 
 void Af::prepare([[maybe_unused]] IPAContext &context,
-		 [[maybe_unused]] const uint32_t frame,
+		 const uint32_t frame,
 		 [[maybe_unused]] IPAFrameContext &frameContext,
 		 Vfe46Params *params)
 {
-	if (!enabled_ || !bfPending_)
+	/* The grid goes again on every start, over the block state's ROI */
+	if (!enabled_ || (!bfPending_ && frame != 0))
 		return;
 
 	/* Runs after Base, so this overrides the ROI in the block state */

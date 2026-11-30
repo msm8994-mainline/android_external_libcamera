@@ -153,17 +153,22 @@ int Base::configure(IPAContext &context, const IPACameraSensorInfo &configInfo)
 
 	context.configuration.bg.hNum = mode_->bgHNum;
 	context.configuration.bg.vNum = mode_->bgVNum;
-	pending_ = true;
 
 	return 0;
 }
 
 void Base::prepare([[maybe_unused]] IPAContext &context,
-		   [[maybe_unused]] const uint32_t frame,
+		   const uint32_t frame,
 		   [[maybe_unused]] IPAFrameContext &frameContext,
 		   Vfe46Params *params)
 {
-	if (!pending_ || !mode_)
+	/*
+	 * The first frame of every start gets the whole block state: the
+	 * driver turns the blocks off when streaming stops, and a camera can
+	 * be started again without being configured, as the Android HAL does
+	 * for a request that follows a flush.
+	 */
+	if (frame != 0 || !mode_)
 		return;
 
 	for (const Record &r : mode_->records) {
@@ -186,8 +191,6 @@ void Base::prepare([[maybe_unused]] IPAContext &context,
 
 	if (!geometry_.isNull())
 		writeGeometry(geometry_, params);
-
-	pending_ = false;
 }
 
 namespace {

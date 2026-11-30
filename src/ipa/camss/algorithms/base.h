@@ -56,7 +56,6 @@ private:
 	const Mode *mode_ = nullptr;
 	/* Frame size the geometry blocks are rebuilt for, when mode_ is another size */
 	Size geometry_;
-	bool pending_ = false;
 };
 
 } /* namespace ipa::camss::algorithms */
