@@ -1576,16 +1576,20 @@ int CameraCapabilities::initializeStaticMetadata()
 	 * The request templates take the first two ranges: {min, max} for
 	 * preview and stills, {max, max} for video recording.
 	 */
+	/*
+	 * The preview range starts at 15 fps, as on stock: a lower floor lets
+	 * the frame length, and with it the preview, stretch in low light
+	 * where the exposure is already at the longest the tuning allows.
+	 */
+	const int32_t previewMinFps = std::min(std::max(minFps, 15), maxYUVFps);
 	std::vector<std::pair<int32_t, int32_t>> fpsRanges = {
-		{ minFps, maxYUVFps }, { maxYUVFps, maxYUVFps },
+		{ previewMinFps, maxYUVFps }, { maxYUVFps, maxYUVFps },
 	};
 	auto addRange = [&](int32_t min, int32_t max) {
 		if (std::find(fpsRanges.begin(), fpsRanges.end(),
 			      std::make_pair(min, max)) == fpsRanges.end())
 			fpsRanges.emplace_back(min, max);
 	};
-	if (minFps < 15 && maxYUVFps >= 30)
-		addRange(15, 30);
 	for (int32_t fps : { 24, 30, 60 }) {
 		bool reached = std::any_of(videoFps.begin(), videoFps.end(),
 					   [&](const auto &v) {
