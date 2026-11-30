@@ -19,6 +19,7 @@
 #include <libcamera/property_ids.h>
 
 #include "camera_device.h"
+#include "torch_led.h"
 
 using namespace libcamera;
 
@@ -100,7 +101,8 @@ CameraHalManager::open(unsigned int id, const hw_module_t *hardwareModule)
 
 	/* The torch is unavailable while its camera is open */
 	if (!camera->flashLed().empty()) {
-		writeTorch(camera, false);
+		writeTorch(camera, 0);
+		torchLevels_.erase(id);
 		notifyTorch(id, TORCH_MODE_STATUS_NOT_AVAILABLE);
 	}
 
@@ -265,33 +267,9 @@ static int writeLedAttr(const std::string &path, unsigned int value)
 	return err;
 }
 
-static unsigned int readLedAttr(const std::string &path)
-{
-	char buf[16] = {};
-	int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return 0;
-
-	ssize_t ret = ::read(fd, buf, sizeof(buf) - 1);
-	::close(fd);
-	if (ret <= 0)
-		return 0;
-
-	return strtoul(buf, nullptr, 10);
-}
-
-int CameraHalManager::writeTorch(CameraDevice *camera, bool enabled)
+int CameraHalManager::writeTorch(CameraDevice *camera, unsigned int level)
 {
 	const std::string dir = "/sys/class/leds/" + camera->flashLed() + "/";
-	unsigned int level = 0;
-	if (enabled) {
-		unsigned int max = readLedAttr(dir + "max_brightness");
-		if (!max)
-			return -ENODEV;
-		/* Two thirds of the maximum, like the vendor torch (120 mA of 200 mA) */
-		level = std::max(1u, max * 2 / 3);
-	}
-
 	int ret = writeLedAttr(dir + "brightness", level);
 	if (ret)
 		LOG(HAL, Error) << "Failed to set the torch of camera "
@@ -316,24 +294,90 @@ int CameraHalManager::setTorchMode(unsigned int id, bool enabled)
 {
 	MutexLocker locker(mutex_);
 
-	CameraDevice *camera = cameraDeviceFromHalId(id);
+	int error;
+	CameraDevice *camera = torchCamera(id, &error);
 	if (!camera)
-		return -EINVAL;
+		return error;
 
-	if (camera->flashLed().empty())
-		return -ENOSYS;
+	unsigned int level = 0;
+	if (enabled) {
+		level = torchLevels(camera->flashLed()).second;
+		if (!level)
+			return -ENODEV;
+	}
 
-	if (camera->isOpen())
-		return -EUSERS;
-
-	int ret = writeTorch(camera, enabled);
+	int ret = writeTorch(camera, level);
 	if (ret)
 		return ret;
+
+	if (level)
+		torchLevels_[id] = level;
+	else
+		torchLevels_.erase(id);
 
 	notifyTorch(id, enabled ? TORCH_MODE_STATUS_AVAILABLE_ON
 				: TORCH_MODE_STATUS_AVAILABLE_OFF);
 
 	return 0;
+}
+
+/* Turn the torch on at a level, or change the level of a torch that is on */
+int CameraHalManager::setTorchLevel(unsigned int id, int level)
+{
+	MutexLocker locker(mutex_);
+
+	int error;
+	CameraDevice *camera = torchCamera(id, &error);
+	if (!camera)
+		return error;
+
+	int max = torchLevels(camera->flashLed()).first;
+	if (level < 1 || level > max)
+		return -EINVAL;
+
+	int ret = writeTorch(camera, level);
+	if (ret)
+		return ret;
+
+	bool wasOff = !torchLevels_.count(id);
+	torchLevels_[id] = level;
+	if (wasOff)
+		notifyTorch(id, TORCH_MODE_STATUS_AVAILABLE_ON);
+
+	return 0;
+}
+
+/* The level of the torch, or the default level while it is off */
+int CameraHalManager::getTorchLevel(unsigned int id, int *level)
+{
+	MutexLocker locker(mutex_);
+
+	CameraDevice *camera = cameraDeviceFromHalId(id);
+	if (!camera)
+		return -EINVAL;
+	if (camera->flashLed().empty())
+		return -ENOSYS;
+
+	auto it = torchLevels_.find(id);
+	*level = it != torchLevels_.end() ? it->second
+					  : torchLevels(camera->flashLed()).second;
+
+	return 0;
+}
+
+CameraDevice *CameraHalManager::torchCamera(unsigned int id, int *error)
+{
+	CameraDevice *camera = cameraDeviceFromHalId(id);
+	if (!camera)
+		*error = -EINVAL;
+	else if (camera->flashLed().empty())
+		*error = -ENOSYS;
+	else if (camera->isOpen())
+		*error = -EUSERS;
+	else
+		return camera;
+
+	return nullptr;
 }
 
 void CameraHalManager::cameraClosed(unsigned int id)

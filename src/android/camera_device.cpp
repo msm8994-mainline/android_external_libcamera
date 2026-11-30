@@ -429,7 +429,7 @@ int CameraDevice::initialize(const CameraConfigData *cameraConfigData)
 		flashLed_ = cameraConfigData->flash;
 
 	return capabilities_.initialize(camera_, orientation_, facing_,
-					!flashLed_.empty());
+					flashLed_);
 }
 
 /*

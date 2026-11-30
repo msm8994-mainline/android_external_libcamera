@@ -41,6 +41,8 @@ public:
 	int getCameraInfo(unsigned int id, struct camera_info *info);
 	void setCallbacks(const camera_module_callbacks_t *callbacks);
 	int setTorchMode(unsigned int id, bool enabled);
+	int setTorchLevel(unsigned int id, int level);
+	int getTorchLevel(unsigned int id, int *level);
 	void cameraClosed(unsigned int id);
 
 private:
@@ -54,7 +56,8 @@ private:
 	void cameraRemoved(std::shared_ptr<libcamera::Camera> cam);
 
 	CameraDevice *cameraDeviceFromHalId(unsigned int id) LIBCAMERA_TSA_REQUIRES(mutex_);
-	int writeTorch(CameraDevice *camera, bool enabled);
+	CameraDevice *torchCamera(unsigned int id, int *error) LIBCAMERA_TSA_REQUIRES(mutex_);
+	int writeTorch(CameraDevice *camera, unsigned int level);
 	void notifyTorch(unsigned int id, int status);
 
 	std::unique_ptr<libcamera::CameraManager> cameraManager_;
@@ -63,6 +66,8 @@ private:
 	const camera_module_callbacks_t *callbacks_;
 	std::vector<std::unique_ptr<CameraDevice>> cameras_ LIBCAMERA_TSA_GUARDED_BY(mutex_);
 	std::map<std::string, unsigned int> cameraIdsMap_ LIBCAMERA_TSA_GUARDED_BY(mutex_);
+	/* Level of each torch that is on, by camera HAL id */
+	std::map<unsigned int, unsigned int> torchLevels_ LIBCAMERA_TSA_GUARDED_BY(mutex_);
 	libcamera::Mutex mutex_;
 
 	unsigned int numInternalCameras_;

@@ -17,6 +17,7 @@
 
 #define LOG_TAG "LibcameraDevice"
 // #define LOG_NDEBUG 0
+#include <dlfcn.h>
 #include <log/log.h>
 #include <utils/Trace.h>
 
@@ -279,14 +280,35 @@ ndk::ScopedAStatus LibcameraDevice::setTorchMode(bool in_on) {
 }
 
 ndk::ScopedAStatus LibcameraDevice::turnOnTorchWithStrengthLevel(int32_t in_torchStrength) {
-    // not supported by hardware module
-    return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+    using SetLevel = int (*)(int, int);
+    auto setLevel = reinterpret_cast<SetLevel>(
+            dlsym(mModule->getDso(), "libcamera_hal_set_torch_level"));
+    if (!setLevel)
+        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+
+    Status status = initStatus();
+    if (status == Status::OK) {
+        status = getAidlStatus(setLevel(mCameraIdInt, in_torchStrength));
+    }
+
+    return fromStatus(status);
 }
 
 ndk::ScopedAStatus LibcameraDevice::getTorchStrengthLevel(int32_t* _aidl_return) {
-    // not supported by hardware module
-    _aidl_return = nullptr;
-    return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+    using GetLevel = int (*)(int, int*);
+    auto getLevel = reinterpret_cast<GetLevel>(
+            dlsym(mModule->getDso(), "libcamera_hal_get_torch_level"));
+    if (!getLevel)
+        return fromStatus(Status::OPERATION_NOT_SUPPORTED);
+
+    Status status = initStatus();
+    if (status == Status::OK) {
+        int level = 0;
+        status = getAidlStatus(getLevel(mCameraIdInt, &level));
+        *_aidl_return = level;
+    }
+
+    return fromStatus(status);
 }
 
 std::shared_ptr<LibcameraDeviceSession> LibcameraDevice::createSession(

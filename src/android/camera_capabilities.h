@@ -26,7 +26,8 @@ public:
 	CameraCapabilities() = default;
 
 	int initialize(std::shared_ptr<libcamera::Camera> camera,
-		       int orientation, int facing, bool hasFlash = false);
+		       int orientation, int facing,
+		       const std::string &flashLed = {});
 
 	CameraMetadata *staticMetadata() const { return staticMetadata_.get(); }
 	libcamera::PixelFormat toPixelFormat(int format) const;
@@ -73,6 +74,7 @@ private:
 
 	int facing_;
 	bool hasFlash_;
+	std::string flashLed_;
 	int orientation_;
 	bool rawStreamAvailable_;
 	bool highSpeedVideoAvailable_ = false;

@@ -6,6 +6,7 @@
  */
 
 #include "camera_capabilities.h"
+#include "torch_led.h"
 
 #include <algorithm>
 #include <array>
@@ -429,12 +430,14 @@ void CameraCapabilities::computeHwLevel(
 }
 
 int CameraCapabilities::initialize(std::shared_ptr<Camera> camera,
-				   int orientation, int facing, bool hasFlash)
+				   int orientation, int facing,
+				   const std::string &flashLed)
 {
 	camera_ = camera;
 	orientation_ = orientation;
 	facing_ = facing;
-	hasFlash_ = hasFlash;
+	hasFlash_ = !flashLed.empty();
+	flashLed_ = flashLed;
 	rawStreamAvailable_ = false;
 	maxFrameDuration_ = 0;
 
@@ -1386,6 +1389,27 @@ int CameraCapabilities::initializeStaticMetadata()
 					: ANDROID_FLASH_INFO_AVAILABLE_FALSE;
 	staticMetadata_->addEntry(ANDROID_FLASH_INFO_AVAILABLE,
 				  flashAvailable);
+
+	/* A torch with more than one level gets a strength control */
+	auto [torchMax, torchDefault] = torchLevels(flashLed_);
+	if (torchMax > 1) {
+		int32_t max = torchMax;
+		int32_t def = torchDefault;
+		staticMetadata_->addEntry(ANDROID_FLASH_TORCH_STRENGTH_MAX_LEVEL, max);
+		staticMetadata_->addEntry(ANDROID_FLASH_TORCH_STRENGTH_DEFAULT_LEVEL, def);
+		availableCharacteristicsKeys_.insert(ANDROID_FLASH_TORCH_STRENGTH_MAX_LEVEL);
+		availableCharacteristicsKeys_.insert(ANDROID_FLASH_TORCH_STRENGTH_DEFAULT_LEVEL);
+
+		/*
+		 * The same levels under the keys behind the public
+		 * FLASH_INFO_STRENGTH_* characteristics, which apps and the
+		 * flashlight tile of SystemUI read.
+		 */
+		staticMetadata_->addEntry(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, max);
+		staticMetadata_->addEntry(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL, def);
+		availableCharacteristicsKeys_.insert(ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+		availableCharacteristicsKeys_.insert(ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL);
+	}
 
 	/* Lens static metadata. */
 	std::vector<float> lensApertures = {

@@ -52,6 +52,22 @@ static int hal_set_torch_mode(const char *camera_id, bool enabled)
 }
 
 /*
+ * Torch strength has no entry in camera_module_t: the AIDL camera device
+ * looks these two up in the module's shared object.
+ */
+extern "C" __attribute__((visibility("default")))
+int libcamera_hal_set_torch_level(int camera_id, int level)
+{
+	return CameraHalManager::instance()->setTorchLevel(camera_id, level);
+}
+
+extern "C" __attribute__((visibility("default")))
+int libcamera_hal_get_torch_level(int camera_id, int *level)
+{
+	return CameraHalManager::instance()->getTorchLevel(camera_id, level);
+}
+
+/*
  * First entry point of the camera HAL module.
  *
  * Initialize the HAL but does not open any camera device yet (see hal_dev_open)
