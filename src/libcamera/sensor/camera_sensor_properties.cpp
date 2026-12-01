@@ -480,9 +480,8 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 				 */
 			},
 			/*
-			 * Exposure and gain both latch at the second frame
-			 * start after the write, as on the OV5647 that shares
-			 * the timing core. \todo Measure on the OnePlus 2.
+			 * Measured on the OnePlus 2 with a driver that writes
+			 * both under group hold.
 			 */
 			.sensorDelays = {
 				.exposureDelay = 2,
@@ -599,7 +598,13 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
 		{ "ov13860", {
 			.unitCellSize = { 1120, 1120 },
 			.testPatternModes = {},
-			.sensorDelays = { },
+			/* Measured on the OnePlus 2. */
+			.sensorDelays = {
+				.exposureDelay = 2,
+				.gainDelay = 2,
+				.vblankDelay = 2,
+				.hblankDelay = 2
+			},
 		} },
 		{ "s5k5e9", {
 			.unitCellSize = { 1120, 1120 },
