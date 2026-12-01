@@ -120,6 +120,12 @@ void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 	if (agc.autoExposureEnabled && agc.autoGainEnabled)
 		d = std::clamp(agc.automatic.digitalGain * agc.automatic.quantizationGain,
 			       1.0, maxDigitalGain_);
+	else if (const auto &hold = context.activeState.agcHold;
+		 hold.valid && hold.light > 0.0 &&
+		 std::abs(std::log(agc.manual.exposure * agc.manual.gain /
+				   hold.light)) < 0.15)
+		/* AE lock: manual values that are the locked auto ones */
+		d = std::clamp(hold.digital, 1.0, maxDigitalGain_);
 
 	params->write(kWbGain0, q7(b * d, 12) << 16 | q7(d, 12));
 	params->write(kWbGain1, q7(r * d, 12));

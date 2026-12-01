@@ -189,6 +189,15 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 			     } }, metadata);
 
 		const auto &state = context.activeState.agc;
+		if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled) {
+			auto &hold = context.activeState.agcHold;
+
+			hold.valid = true;
+			hold.light = state.automatic.exposure * state.automatic.gain;
+			hold.digital = state.automatic.digitalGain *
+				       state.automatic.quantizationGain;
+		}
+
 		if (frame >= kRememberFromFrame && state.autoExposureEnabled &&
 		    state.autoGainEnabled)
 			lastExposure_ = state.automatic.exposure *

@@ -69,6 +69,17 @@ struct IPAActiveState {
 		int32_t position;
 		int32_t manualPosition;
 	} af;
+
+	/*
+	 * Exposure as last measured with both auto loops on: the light
+	 * (lines times gain) and the digital gain applied on top, so that
+	 * locking auto exposure keeps the picture as it was.
+	 */
+	struct {
+		bool valid = false;
+		double light = 0.0;
+		double digital = 1.0;
+	} agcHold;
 };
 
 struct IPAFrameContext : public FrameContext {
