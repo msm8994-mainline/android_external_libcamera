@@ -274,9 +274,20 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
 
 void IPACamss::setControls(const uint32_t frame, const IPAFrameContext &frameContext)
 {
+	/*
+	 * The frame context's exposure and gain were taken when its request
+	 * was queued, the whole request queue ago. In auto mode send the newest
+	 * result: the statistics are matched with the values the sensor really
+	 * had, from the delayed controls. Manual values stay with their frame.
+	 */
+	const agc::ActiveState &agc = context_.activeState.agc;
+	const uint32_t exposure = frameContext.agc.autoExposureEnabled
+				? agc.automatic.exposure : frameContext.agc.exposure;
+	const double gain = frameContext.agc.autoGainEnabled
+			  ? agc.automatic.gain : frameContext.agc.gain;
+
 	ControlList ctrls(context_.sensorControls);
-	agc::prepareControls(ctrls, context_.camHelper.get(),
-			     frameContext.agc.exposure, frameContext.agc.gain);
+	agc::prepareControls(ctrls, context_.camHelper.get(), exposure, gain);
 	if (frameContext.agc.vblank && context_.sensorControls.count(V4L2_CID_VBLANK))
 		ctrls.set(V4L2_CID_VBLANK, static_cast<int32_t>(frameContext.agc.vblank));
 
