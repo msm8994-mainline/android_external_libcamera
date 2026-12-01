@@ -286,8 +286,13 @@ bool CameraCapabilities::validateManualSensorCapability()
 	 *     android.blackLevel.lock
 	 * Auto exposure lock
 	 *     android.control.aeLock
+	 *
+	 * Exposure time, sensitivity and frame duration come from the camera's
+	 * own controls and the lock holds the last auto values. There is no
+	 * black level lock and the camera has no adjustable lens or flash
+	 * power.
 	 */
-	return false;
+	return true;
 }
 
 bool CameraCapabilities::validateManualPostProcessingCapability()
@@ -1066,9 +1071,22 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES,
 				  aeAvailableAntiBandingModes);
 
+	/*
+	 * Manual exposure needs the camera to switch exposure time and gain
+	 * between auto and manual, and to set both and the frame duration.
+	 */
+	const ControlInfoMap &camControls = camera_->controls();
+	const bool manualAe = camControls.count(controls::ExposureTimeMode.id()) &&
+			      camControls.count(controls::AnalogueGainMode.id()) &&
+			      camControls.count(controls::ExposureTime.id()) &&
+			      camControls.count(controls::AnalogueGain.id()) &&
+			      camControls.count(controls::FrameDurationLimits.id());
+
 	std::vector<uint8_t> aeAvailableModes = {
 		ANDROID_CONTROL_AE_MODE_ON,
 	};
+	if (manualAe)
+		aeAvailableModes.push_back(ANDROID_CONTROL_AE_MODE_OFF);
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_MODES,
 				  aeAvailableModes);
 
@@ -1149,7 +1167,8 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_CONTROL_SCENE_MODE_OVERRIDES,
 				  sceneModesOverride);
 
-	uint8_t aeLockAvailable = ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
+	uint8_t aeLockAvailable = manualAe ? ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE :
+					     ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_LOCK_AVAILABLE,
 				  aeLockAvailable);
 
@@ -1157,7 +1176,13 @@ int CameraCapabilities::initializeStaticMetadata()
 	staticMetadata_->addEntry(ANDROID_CONTROL_AWB_LOCK_AVAILABLE,
 				  awbLockAvailable);
 
-	char availableControlModes = ANDROID_CONTROL_MODE_AUTO;
+	/* The control mode off means AE off here; white balance stays on */
+	std::vector<uint8_t> availableControlModes = {
+		ANDROID_CONTROL_MODE_AUTO,
+	};
+	if (manualAe)
+		availableControlModes.insert(availableControlModes.begin(),
+					     ANDROID_CONTROL_MODE_OFF);
 	staticMetadata_->addEntry(ANDROID_CONTROL_AVAILABLE_MODES,
 				  availableControlModes);
 
@@ -1234,9 +1259,16 @@ int CameraCapabilities::initializeStaticMetadata()
 					  data);
 	}
 
+	/* ISO 100 at unity gain, as the results report it */
 	int32_t sensitivityRange[] = {
-		32, 2400,
+		100, 1600,
 	};
+	const auto &gainInfo = controlsInfo.find(&controls::AnalogueGain);
+	if (gainInfo != controlsInfo.end()) {
+		sensitivityRange[0] = std::min<int32_t>(
+			100, std::lround(gainInfo->second.min().get<float>() * 100.0f));
+		sensitivityRange[1] = std::lround(gainInfo->second.max().get<float>() * 100.0f);
+	}
 	staticMetadata_->addEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
 				  sensitivityRange);
 
@@ -1801,6 +1833,16 @@ std::unique_ptr<CameraMetadata> CameraCapabilities::requestTemplateManual() cons
 	std::unique_ptr<CameraMetadata> manualTemplate = requestTemplatePreview();
 	if (!manualTemplate)
 		return nullptr;
+
+	/* Manual exposure with sensible values to start from */
+	uint8_t aeMode = ANDROID_CONTROL_AE_MODE_OFF;
+	manualTemplate->updateEntry(ANDROID_CONTROL_AE_MODE, aeMode);
+	int64_t exposureTime = 10 * 1000 * 1000;
+	manualTemplate->addEntry(ANDROID_SENSOR_EXPOSURE_TIME, exposureTime);
+	int32_t sensitivity = 100;
+	manualTemplate->addEntry(ANDROID_SENSOR_SENSITIVITY, sensitivity);
+	int64_t frameDuration = 1000 * 1000 * 1000 / 30;
+	manualTemplate->addEntry(ANDROID_SENSOR_FRAME_DURATION, frameDuration);
 
 	return manualTemplate;
 }

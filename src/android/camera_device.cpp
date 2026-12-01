@@ -1056,6 +1056,60 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
 			     { minDuration, maxDuration });
 	}
 
+	/*
+	 * Manual exposure: with AE off (or the control mode off) the request's
+	 * exposure time, sensitivity and frame duration apply. A lock holds
+	 * what auto exposure had settled on: both modes go manual without
+	 * values, and the algorithm keeps the last ones.
+	 */
+	if (camera_->controls().count(controls::ExposureTimeMode.id()) &&
+	    camera_->controls().count(controls::AnalogueGainMode.id())) {
+		if (settings.getEntry(ANDROID_CONTROL_MODE, &entry))
+			controlMode_ = entry.data.u8[0];
+		if (settings.getEntry(ANDROID_CONTROL_AE_MODE, &entry))
+			aeMode_ = entry.data.u8[0];
+		if (settings.getEntry(ANDROID_CONTROL_AE_LOCK, &entry))
+			aeLock_ = entry.data.u8[0] == ANDROID_CONTROL_AE_LOCK_ON;
+
+		const bool manual = controlMode_ == ANDROID_CONTROL_MODE_OFF ||
+				    aeMode_ == ANDROID_CONTROL_AE_MODE_OFF;
+		if (manual) {
+			controls.set(controls::ExposureTimeMode,
+				     controls::ExposureTimeModeManual);
+			controls.set(controls::AnalogueGainMode,
+				     controls::AnalogueGainModeManual);
+
+			if (settings.getEntry(ANDROID_SENSOR_EXPOSURE_TIME, &entry))
+				controls.set(controls::ExposureTime,
+					     static_cast<int32_t>(entry.data.i64[0] / 1000));
+
+			if (settings.getEntry(ANDROID_SENSOR_SENSITIVITY, &entry))
+				controls.set(controls::AnalogueGain,
+					     std::max(entry.data.i32[0], 100) / 100.0f);
+
+			if (settings.getEntry(ANDROID_SENSOR_FRAME_DURATION, &entry) &&
+			    entry.data.i64[0] > 0) {
+				int64_t duration = entry.data.i64[0] / 1000;
+				controls.set(controls::FrameDurationLimits,
+					     { duration, duration });
+			}
+		} else if (aeLock_) {
+			controls.set(controls::ExposureTimeMode,
+				     controls::ExposureTimeModeManual);
+			controls.set(controls::AnalogueGainMode,
+				     controls::AnalogueGainModeManual);
+		} else {
+			controls.set(controls::ExposureTimeMode,
+				     controls::ExposureTimeModeAuto);
+			controls.set(controls::AnalogueGainMode,
+				     controls::AnalogueGainModeAuto);
+		}
+
+		descriptor->aeMode_ = aeMode_;
+		descriptor->aeLock_ = aeLock_;
+		descriptor->controlMode_ = controlMode_;
+	}
+
 	if (settings.getEntry(ANDROID_SCALER_CROP_REGION, &entry)) {
 		/* Only set the control if the camera supports it */
 		auto iter = camera_->controls().find(controls::ScalerCrop.id());
@@ -1820,10 +1874,11 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
 				 value32);
 
-	value = ANDROID_CONTROL_AE_LOCK_OFF;
+	value = descriptor.aeLock_ ? ANDROID_CONTROL_AE_LOCK_ON :
+				     ANDROID_CONTROL_AE_LOCK_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_LOCK, value);
 
-	value = ANDROID_CONTROL_AE_MODE_ON;
+	value = descriptor.aeMode_;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_MODE, value);
 
 	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry))
@@ -1840,7 +1895,13 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 			(uint8_t)ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, value);
 
-	value = ANDROID_CONTROL_AE_STATE_CONVERGED;
+	if (descriptor.controlMode_ == ANDROID_CONTROL_MODE_OFF ||
+	    descriptor.aeMode_ == ANDROID_CONTROL_AE_MODE_OFF)
+		value = ANDROID_CONTROL_AE_STATE_INACTIVE;
+	else if (descriptor.aeLock_)
+		value = ANDROID_CONTROL_AE_STATE_LOCKED;
+	else
+		value = ANDROID_CONTROL_AE_STATE_CONVERGED;
 	resultMetadata->addEntry(ANDROID_CONTROL_AE_STATE, value);
 
 	const auto &afState = metadata.get(controls::AfState);
@@ -1924,7 +1985,7 @@ CameraDevice::getResultMetadata(const Camera3RequestDescriptor &descriptor) cons
 	value = ANDROID_CONTROL_EFFECT_MODE_OFF;
 	resultMetadata->addEntry(ANDROID_CONTROL_EFFECT_MODE, value);
 
-	value = ANDROID_CONTROL_MODE_AUTO;
+	value = descriptor.controlMode_;
 	resultMetadata->addEntry(ANDROID_CONTROL_MODE, value);
 
 	value = ANDROID_CONTROL_SCENE_MODE_DISABLED;

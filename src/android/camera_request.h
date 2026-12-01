@@ -77,6 +77,10 @@ public:
 	/* Android AF mode and continuous-AF lock in effect for this request */
 	uint8_t afMode_ = 0;
 	bool afLocked_ = false;
+	/* Android AE mode, AE lock and control mode in effect for this request */
+	uint8_t aeMode_ = 1;
+	bool aeLock_ = false;
+	uint8_t controlMode_ = 1;
 	std::unique_ptr<libcamera::Request> request_;
 	std::unique_ptr<CameraMetadata> resultMetadata_;
 

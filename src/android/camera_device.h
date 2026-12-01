@@ -145,4 +145,7 @@ private:
 
 	uint8_t afMode_ = 0;
 	bool afLocked_ = false;
+	uint8_t aeMode_ = 1;
+	bool aeLock_ = false;
+	uint8_t controlMode_ = 1;
 };
