@@ -970,6 +970,11 @@ void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 	if (!cancelled && !metadata.contains(controls::SensorTimestamp.id()))
 		metadata.set(controls::SensorTimestamp, buffer->metadata().timestamp);
 
+	/* The OV5648's first frame is overexposed whatever is programmed. */
+	if (!cancelled && buffer->metadata().sequence == 0 &&
+	    sensor_->model() == "ov5648")
+		buffer->_d()->metadata().status = FrameMetadata::FrameStartup;
+
 	if (pipe()->completeBuffer(request, buffer))
 		tryComplete(info, cancelled);
 }
