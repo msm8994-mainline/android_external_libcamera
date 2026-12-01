@@ -152,7 +152,11 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 		  IPAFrameContext &frameContext, const Vfe46Stats *stats,
 		  ControlList &metadata)
 {
-	if (stats && stats->valid(CAMSS_VFE46_STATS_BG)) {
+	/*
+	 * The first frame after stream-on need not follow the programmed
+	 * exposure: the OV5648 returns a near-white one. Don't steer by it.
+	 */
+	if (frame > 0 && stats && stats->valid(CAMSS_VFE46_STATS_BG)) {
 		/* The image the user sees has the white balance applied */
 		RGB<double> means = bgMeans(context, *stats, false).rgb;
 		const RGB<double> &wb = frameContext.awb.gains;
