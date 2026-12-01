@@ -1546,6 +1546,26 @@ void CameraDevice::requestComplete(Request *request)
 		descriptor->resultMetadata_ = std::make_unique<CameraMetadata>(0, 0);
 	}
 
+	/*
+	 * Drop frames the pipeline marks as unfit for display, unless the
+	 * request also has streams generated from them, such as a still.
+	 */
+	if (descriptor->pendingStreamsToProcess_.empty()) {
+		for (auto &buffer : descriptor->buffers_) {
+			if (buffer.stream->type() != CameraStream::Type::Direct ||
+			    buffer.frameBuffer->metadata().status !=
+				    FrameMetadata::FrameStartup)
+				continue;
+
+			LOG(HAL, Debug) << "Dropping startup frame "
+					<< descriptor->frameNumber_;
+			buffer.status = Camera3RequestDescriptor::Status::Error;
+			notifyError(descriptor->frameNumber_,
+				    buffer.stream->camera3Stream(),
+				    CAMERA3_MSG_ERROR_BUFFER);
+		}
+	}
+
 	/* Handle post-processing. */
 	MutexLocker locker(descriptor->streamsProcessMutex_);
 
