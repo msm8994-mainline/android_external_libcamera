@@ -10,6 +10,7 @@
 #include "agc.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include <libcamera/base/log.h>
@@ -44,6 +45,10 @@ static constexpr utils::Duration kStartFrameDuration = std::chrono::microseconds
 
 int Agc::init(IPAContext &context, const ValueNode &tuningData)
 {
+	/* flickerPeriod: microseconds, 8333 for 60 Hz mains, 10000 for 50 Hz */
+	flickerPeriod_ = std::chrono::microseconds(
+		tuningData["flickerPeriod"].get<uint32_t>().value_or(0));
+
 	return agc_.init(tuningData, context.camHelper.get(), {
 		.sensorInfo = context.sensorInfo,
 		.sensorControls = context.sensorControls,
@@ -100,6 +105,42 @@ void Agc::seed(const agc::Session &session, agc::ActiveState &state,
 	state.automatic.exposure = lines;
 	state.automatic.gain = gain;
 	state.automatic.digitalGain = std::max(1.0, total / (time * gain));
+}
+
+/*
+ * Lamps on the mains flicker at twice its frequency. An exposure time that
+ * is not a whole number of flicker periods catches a different share of the
+ * flicker in every frame, and as the frame rate is never exactly a divisor
+ * of the flicker frequency the picture pulses at the beat frequency. Round
+ * the exposure time down to whole periods and make up the difference with
+ * gain, analogue first. Exposures shorter than one period (bright daylight)
+ * are left alone.
+ */
+void Agc::avoidFlicker(const agc::Session &session, agc::ActiveState &state) const
+{
+	if (!flickerPeriod_ || !state.automatic.exposure)
+		return;
+
+	const utils::Duration time = state.automatic.exposure * session.lineDuration;
+	if (time < flickerPeriod_)
+		return;
+
+	const unsigned int periods = static_cast<unsigned int>(time / flickerPeriod_);
+	const uint32_t lines = std::max<uint32_t>(1, std::lround(
+		periods * flickerPeriod_ / session.lineDuration));
+	if (lines >= state.automatic.exposure)
+		return;
+
+	double gain = state.automatic.gain * state.automatic.exposure / lines;
+	double digital = state.automatic.digitalGain;
+	if (gain > session.maxAnalogueGain) {
+		digital *= gain / session.maxAnalogueGain;
+		gain = session.maxAnalogueGain;
+	}
+
+	state.automatic.exposure = lines;
+	state.automatic.gain = gain;
+	state.automatic.digitalGain = digital;
 }
 
 void Agc::queueRequest(IPAContext &context, const uint32_t frame,
@@ -187,6 +228,9 @@ void Agc::process(IPAContext &context, const uint32_t frame,
 				     .exposure = frameContext.sensor.exposure,
 				     .gain = frameContext.sensor.gain,
 			     } }, metadata);
+
+		if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled)
+			avoidFlicker(context.configuration.agc, context.activeState.agc);
 
 		const auto &state = context.activeState.agc;
 		if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled) {

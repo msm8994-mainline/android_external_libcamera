@@ -41,6 +41,10 @@ private:
 	 * carries over to the next time this camera is opened or configured.
 	 */
 	utils::Duration lastExposure_{};
+	/* Mains light flicker period the exposure time is kept a multiple of */
+	utils::Duration flickerPeriod_{};
+
+	void avoidFlicker(const agc::Session &session, agc::ActiveState &state) const;
 };
 
 } /* namespace ipa::camss::algorithms */
