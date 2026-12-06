@@ -11,6 +11,10 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,9 +31,11 @@
 #include <linux/media-bus-format.h>
 #include <linux/media.h>
 #include <linux/qcom-camss-vfe46.h>
+#include <linux/qcom-cpp.h>
 #include <linux/v4l2-controls.h>
 #include <linux/videodev2.h>
 
+#include <libcamera/base/file.h>
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
 
@@ -59,6 +65,8 @@
 #include "libcamera/internal/v4l2_subdevice.h"
 #include "libcamera/internal/v4l2_videodevice.h"
 
+#include "cpp_message.h"
+
 namespace libcamera {
 
 LOG_DEFINE_CATEGORY(Camss)
@@ -71,6 +79,12 @@ namespace {
  * stay below it.
  */
 constexpr unsigned int kCamssBufferCount = 16;
+/*
+ * Internal buffers the VFE writes for the CPP: each is filtered and free
+ * again as soon as the VFE is done with it, so a few keep the VFE busy
+ * (and a 13 MP stream does not take sixteen 20 MB buffers).
+ */
+constexpr unsigned int kCamssCppBufferCount = 4;
 
 /*
  * Image buffers a stream asks Android for. A request holds its buffer from
@@ -138,7 +152,64 @@ struct CamssPath {
 	Stream stream;
 	/* Part of the current configuration */
 	bool enabled = false;
+
+	/*
+	 * Noise reduction in the CPP: the VFE writes internal buffers, the
+	 * CPP filters each into the request's buffer.
+	 */
+	bool cpp = false;
+	std::vector<std::unique_ptr<FrameBuffer>> cppBuffers;
+	std::queue<FrameBuffer *> cppFree;
+	/* internal buffer -> the request buffer it is for */
+	std::map<FrameBuffer *, FrameBuffer *> cppTargets;
+	/* request buffers waiting for an internal buffer */
+	std::queue<FrameBuffer *> cppPending;
 };
+
+/* Stock wavelet noise reduction words per gain, from the chromatix */
+struct CamssCppDenoise {
+	std::vector<std::pair<float, camss::CppDenoiseWords>> entries;
+
+	int load(const std::string &path);
+	const camss::CppDenoiseWords &forGain(double gain) const;
+};
+
+int CamssCppDenoise::load(const std::string &path)
+{
+	File file(path);
+	if (!file.open(File::OpenModeFlag::ReadOnly))
+		return -ENOENT;
+
+	std::vector<uint8_t> data(file.size());
+	if (file.read(data) != static_cast<ssize_t>(data.size()) || data.size() < 12)
+		return -EINVAL;
+
+	uint32_t header[3];
+	memcpy(header, data.data(), sizeof(header));
+	const size_t entrySize = 4 + 63 * 4;
+	if (memcmp(data.data(), "CPPW", 4) || header[1] != 1 ||
+	    data.size() < 12 + header[2] * entrySize || !header[2])
+		return -EINVAL;
+
+	entries.resize(header[2]);
+	for (unsigned int i = 0; i < header[2]; i++) {
+		const uint8_t *e = data.data() + 12 + i * entrySize;
+		memcpy(&entries[i].first, e, 4);
+		memcpy(entries[i].second.data(), e + 4, 63 * 4);
+	}
+
+	return 0;
+}
+
+const camss::CppDenoiseWords &CamssCppDenoise::forGain(double gain) const
+{
+	/* The closest gain: the table steps are fine (about 9 %) */
+	size_t best = 0;
+	for (size_t i = 1; i < entries.size(); i++)
+		if (std::abs(entries[i].first - gain) < std::abs(entries[best].first - gain))
+			best = i;
+	return entries[best].second;
+}
 
 /* A sensor mode: a frame size, and a frame interval set after the format */
 struct CamssSensorMode {
@@ -236,6 +307,12 @@ public:
 
 	bool running_;
 	bool videoStreaming_;
+
+	/* CPP noise reduction: the device, the sensor's tables, the last gain */
+	int cppFd_ = -1;
+	CamssCppDenoise cppDenoise_;
+	double cppGain_ = 1.0;
+	int runCpp(CamssPath &path, FrameBuffer *in, FrameBuffer *out);
 };
 
 class CamssCameraConfiguration : public CameraConfiguration
@@ -441,6 +518,14 @@ int CamssCameraData::loadIPA()
 	}
 
 	updateControls(ipaControls);
+
+	/* CPP noise reduction, when the kernel has the CPP and the tuning has the tables */
+	std::string dir = tuningFile.substr(0, tuningFile.rfind('/') + 1);
+	if (!cppDenoise_.load(dir + sensor_->model() + "-cpp-wnr.bin")) {
+		cppFd_ = ::open("/dev/qcom-cpp", O_RDWR | O_CLOEXEC);
+		if (cppFd_ < 0)
+			LOG(Camss, Info) << "No CPP: " << strerror(errno);
+	}
 
 	return 0;
 }
@@ -953,8 +1038,83 @@ void CamssCameraData::cancelPending()
 	}
 }
 
+int CamssCameraData::runCpp(CamssPath &path, FrameBuffer *in, FrameBuffer *out)
+{
+	const StreamConfiguration &cfg = path.stream.configuration();
+	const camss::CppDenoiseWords &words = cppDenoise_.forGain(cppGain_);
+	std::vector<uint32_t> msg = camss::cppFrameMessage(cfg.size.width, cfg.size.height,
+							   cfg.stride, &words);
+	if (msg.empty())
+		return -EINVAL;
+
+	struct qcom_cpp_frame frame = {};
+	frame.in_fd = in->planes()[0].fd.get();
+	frame.out_fd = out->planes()[0].fd.get();
+	frame.in_offset = in->planes()[0].offset;
+	frame.out_offset = out->planes()[0].offset;
+	frame.msg = reinterpret_cast<uintptr_t>(msg.data());
+	frame.words = msg.size();
+
+	if (ioctl(cppFd_, QCOM_CPP_IOC_PROCESS, &frame) < 0)
+		return -errno;
+
+	return 0;
+}
+
 void CamssCameraData::imageBufferReady(FrameBuffer *buffer)
 {
+	/* An internal buffer: filter it into the request's buffer */
+	for (CamssPath &path : paths_) {
+		auto it = path.cppTargets.find(buffer);
+		if (it == path.cppTargets.end())
+			continue;
+
+		FrameBuffer *out = it->second;
+		path.cppTargets.erase(it);
+
+		const FrameMetadata &md = buffer->metadata();
+		FrameMetadata &outMd = out->_d()->metadata();
+		outMd.status = md.status;
+		outMd.sequence = md.sequence;
+		outMd.timestamp = md.timestamp;
+
+		if (md.status == FrameMetadata::FrameSuccess) {
+			int ret = runCpp(path, buffer, out);
+			if (ret) {
+				LOG(Camss, Error) << "CPP failed: " << strerror(-ret);
+				outMd.status = FrameMetadata::FrameError;
+			}
+		}
+
+		unsigned int i = 0;
+		for (FrameMetadata::Plane &plane : outMd.planes())
+			plane.bytesused = out->planes()[i++].length;
+
+		path.cppFree.push(buffer);
+
+		/* A request waiting for an internal buffer gets this one */
+		if (running_ && !path.cppPending.empty() && path.cppFree.size() == 1) {
+			FrameBuffer *next = path.cppPending.front();
+			FrameBuffer *internal = path.cppFree.front();
+			path.cppPending.pop();
+			path.cppFree.pop();
+			path.cppTargets[internal] = next;
+			if (path.video->queueBuffer(internal)) {
+				LOG(Camss, Error) << "Failed to queue a CPP buffer";
+				path.cppTargets.erase(internal);
+				path.cppFree.push(internal);
+				next->_d()->cancel();
+				Request *nextRequest = next->request();
+				CamssFrameInfo *nextInfo = findFrameInfo(nextRequest);
+				if (pipe()->completeBuffer(nextRequest, next) && nextInfo)
+					tryComplete(nextInfo, true);
+			}
+		}
+
+		buffer = out;
+		break;
+	}
+
 	Request *request = buffer->request();
 	CamssFrameInfo *info = findFrameInfo(request);
 	if (!info)
@@ -1060,7 +1220,23 @@ void CamssCameraData::paramsComputed(unsigned int frame, uint32_t bytesused)
 	bool failed = false;
 	for (const auto &[stream, buffer] : request->buffers()) {
 		CamssPath *path = pathOf(stream);
-		ret = path && path->enabled ? path->video->queueBuffer(buffer) : -EINVAL;
+		FrameBuffer *target = buffer;
+		if (path && path->enabled && path->cpp) {
+			if (path->cppFree.empty()) {
+				/* queued once the CPP frees an internal buffer */
+				path->cppPending.push(buffer);
+				continue;
+			} else {
+				target = path->cppFree.front();
+				path->cppFree.pop();
+				path->cppTargets[target] = buffer;
+			}
+		}
+		ret = path && path->enabled && target ? path->video->queueBuffer(target) : -EINVAL;
+		if (ret && target && target != buffer) {
+			path->cppTargets.erase(target);
+			path->cppFree.push(target);
+		}
 		if (ret) {
 			LOG(Camss, Error) << "Failed to queue the image of frame "
 					  << frame << " for stream " << stream;
@@ -1105,6 +1281,13 @@ void CamssCameraData::metadataReady(unsigned int frame, const ControlList &metad
 	CamssFrameInfo &info = it->second;
 	info.request->_d()->metadata().merge(metadata);
 	info.metadataDone = true;
+
+	/* The CPP filters by the total gain of the newest frame */
+	const auto again = metadata.get(controls::AnalogueGain);
+	if (again) {
+		const auto dgain = metadata.get(controls::DigitalGain);
+		cppGain_ = *again * (dgain ? *dgain : 1.0);
+	}
 
 	tryComplete(&info);
 }
@@ -1559,8 +1742,26 @@ int PipelineHandlerCamss::allocateBuffers(Camera *camera)
 		if (!path.enabled)
 			continue;
 
-		unsigned int count = std::max(path.stream.configuration().bufferCount,
-					      kCamssBufferCount);
+		const StreamConfiguration &cfg = path.stream.configuration();
+		unsigned int count = std::max(cfg.bufferCount, kCamssBufferCount);
+
+		/* NV12 streams, previews and stills alike, go through the CPP */
+		path.cpp = data->cppFd_ >= 0 && !data->cppDenoise_.entries.empty() &&
+			   cfg.pixelFormat == formats::NV12;
+		if (path.cpp) {
+			ret = path.video->allocateBuffers(std::min(count, kCamssCppBufferCount),
+							  &path.cppBuffers);
+			if (ret < 0) {
+				LOG(Camss, Warning) << "No CPP buffers: " << ret;
+				path.cpp = false;
+			} else {
+				for (const std::unique_ptr<FrameBuffer> &b : path.cppBuffers)
+					path.cppFree.push(b.get());
+				LOG(Camss, Info) << "CPP noise reduction on " << cfg.toString();
+				continue;
+			}
+		}
+
 		ret = path.video->importBuffers(count);
 		if (ret < 0)
 			return ret;
@@ -1591,6 +1792,11 @@ void PipelineHandlerCamss::freeBuffers(Camera *camera)
 		if (path.enabled && path.video->releaseBuffers())
 			LOG(Camss, Error) << "Failed to release the image buffers of "
 					  << path.video->deviceNode();
+		path.cppTargets.clear();
+		path.cppPending = {};
+		path.cppFree = {};
+		path.cppBuffers.clear();
+		path.cpp = false;
 	}
 	if (data->params_->releaseBuffers())
 		LOG(Camss, Error) << "Failed to release parameters buffers";

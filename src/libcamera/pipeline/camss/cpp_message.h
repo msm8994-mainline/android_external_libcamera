@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Qualcomm CPP firmware 1.8 frame messages
+ */
+
+#pragma once
+
+#include <array>
+#include <stdint.h>
+#include <vector>
+
+namespace libcamera {
+
+namespace camss {
+
+/* Words 331..393 of a frame message: the spatial denoise of Y, Cb and Cr */
+using CppDenoiseWords = std::array<uint32_t, 63>;
+
+/*
+ * Frame message for NV12 in and out at the same size and stride: no
+ * scaling, rotation, sharpening or temporal filtering; wavelet noise
+ * reduction when denoise is given. The stripe read and write pointers hold
+ * offsets into the frame (luma at 0, chroma at stride * height); the kernel
+ * adds the buffer addresses.
+ */
+std::vector<uint32_t> cppFrameMessage(unsigned int width, unsigned int height,
+				      unsigned int stride,
+				      const CppDenoiseWords *denoise);
+
+} /* namespace camss */
+
+} /* namespace libcamera */

@@ -2,4 +2,5 @@
 
 libcamera_internal_sources += files([
     'camss.cpp',
+    'cpp_message.cpp',
 ])
