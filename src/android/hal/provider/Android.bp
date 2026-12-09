@@ -69,6 +69,12 @@ prebuilt_etc {
     installable: false,
 }
 
+linker_config {
+    name: "com.android.hardware.camera.libcamera-linker-config",
+    src: "apex_linkerconfig.json",
+    installable: false,
+}
+
 apex {
     name: "com.android.hardware.camera.libcamera",
     manifest: "apex_manifest.json",
@@ -81,6 +87,7 @@ apex {
         "android.hardware.camera.provider-V1-libcamera-service",
     ],
     prebuilts: [
+        "com.android.hardware.camera.libcamera-linker-config",
         "android.hardware.camera.libcamera.xml",
         "android.hardware.camera.libcamera.rc",
     ],
