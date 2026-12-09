@@ -30,6 +30,39 @@ cc_library_shared {
     ],
 }
 
+// libcamera takes a module's signature from a file beside it. Generated files
+// install under etc, so the file is there and a link to it beside the module.
+
+cc_genrule {
+    name: "ipa_softisp_sign",
+    vendor: true,
+    srcs: [
+        ":ipa_softisp",
+        ":libcamera_ipa_priv_key",
+    ],
+    tool_files: ["ipa-sign.sh"],
+    cmd: "bash $(location ipa-sign.sh) $(location :libcamera_ipa_priv_key)" +
+        " $(location :ipa_softisp) $(out)",
+    out: ["ipa_softisp.so.sign"],
+}
+
+prebuilt_etc {
+    name: "ipa_softisp.so.sign",
+    vendor: true,
+    src: ":ipa_softisp_sign",
+    sub_dir: "libcamera/ipa",
+    required: [
+        "ipa_softisp.so.sign_symlink",
+    ],
+}
+
+install_symlink {
+    name: "ipa_softisp.so.sign_symlink",
+    vendor: true,
+    installed_location: "lib64/libcamera/ipa_softisp.so.sign",
+    symlink_target: "/vendor/etc/libcamera/ipa/ipa_softisp.so.sign",
+}
+
 prebuilt_etc {
     name: "libcamera_ipa_softisp_uncalibrated.yaml",
     vendor: true,

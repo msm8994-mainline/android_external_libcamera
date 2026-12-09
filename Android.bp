@@ -24,6 +24,7 @@ cc_defaults {
         "-g3",
         "-Werror",
         "-DHAVE_LOCALE_T",
+        "-DHAVE_IPA_PUBKEY=1",
         "-Wshadow",
         "-Wno-c99-designator",
         "-Wextra-semi",
@@ -56,11 +57,13 @@ cc_library_shared {
         ":libcamera_property_ids_cpp",
         ":libcamera_version_cpp",
         ":libcamera_softisp_ipa_proxy_cpp",
+        ":libcamera_ipa_pub_key_cpp",
     ],
     exclude_srcs: [
         "src/libcamera/device_enumerator_udev.cpp",
     ],
     cflags: [
+        "-DHAVE_CRYPTO=1",
         "-DHAVE_DEBAYER_EGL=1",
     ],
     generated_headers: [
@@ -74,6 +77,7 @@ cc_library_shared {
         "libcamera_generated_headers",
     ],
     shared_libs: [
+        "libcrypto",
         "libdl",
         "libEGL",
         "libGLESv2",
@@ -93,6 +97,29 @@ cc_library_static {
     export_static_lib_headers: [
         "libyaml",
     ],
+}
+
+// The key meson makes for each build: IPA modules are signed with it, and
+// libcamera runs a module that carries its signature in its own process
+
+genrule {
+    name: "libcamera_ipa_priv_key",
+    tool_files: ["utils/gen-ipa-priv-key.sh"],
+    cmd: "bash $(location utils/gen-ipa-priv-key.sh) $(out)",
+    out: ["ipa-priv-key.pem"],
+}
+
+genrule {
+    name: "libcamera_ipa_pub_key_cpp",
+    tools: ["libcamera_codegen_python"],
+    tool_files: ["utils/codegen/gen-ipa-pub-key.py"],
+    srcs: [
+        ":libcamera_ipa_priv_key",
+        "src/libcamera/ipa_pub_key.cpp.in",
+    ],
+    cmd: "$(location libcamera_codegen_python) $(location utils/codegen/gen-ipa-pub-key.py)" +
+        " $(in) $(out)",
+    out: ["ipa_pub_key.cpp"],
 }
 
 // The sources meson generates, generated here the same way
